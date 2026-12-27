@@ -14,6 +14,7 @@ from typing import Dict, List, Tuple
 import qrcode
 
 GITHUB_URL = "https://github.com/danimap27/gridsnap"
+APP_CAMERA_URL = "https://danimap27.github.io/gridsnap/?camera=1"
 
 MM_TO_PT = 72.0 / 25.4
 
@@ -114,7 +115,7 @@ def get_aruco_grid(marker_id: int) -> List[List[int]]:
         return grid
 
 
-def generate_calibration_pdf(output_path: str | Path, paper: str = "A4", qr_url: str = GITHUB_URL) -> Path:
+def generate_calibration_pdf(output_path: str | Path, paper: str = "A4", qr_url: str = APP_CAMERA_URL) -> Path:
     """Write a pure vector PDF 1.4 calibration sheet with exact millimeter dimensions."""
     spec = SHEETS[paper.upper()]
     w_pt = spec.width_mm * MM_TO_PT
@@ -197,8 +198,8 @@ def generate_calibration_pdf(output_path: str | Path, paper: str = "A4", qr_url:
     pdf_text(bar_x0, spec.margin_mm + 5.0, f"GridSnap Calibration Mat ({spec.name} {spec.width_mm:.0f}x{spec.height_mm:.0f} mm) - Print at 100% Scale", 8.0, 0.15)
     pdf_text(bar_x0 + 18.0, bar_y + 6.5, "100.0 mm verify bar (auto-checked against paper edges)", 7.0, 0.35)
     tx_info = qr_x0 + qr_size_mm + 4.5
-    pdf_text(tx_info, qr_y0 + 4.5, "GridSnap - Open Source (MIT)", 8.0, 0.15)
-    pdf_text(tx_info, qr_y0 + 9.2, "github.com/danimap27/gridsnap", 7.5, 0.25)
+    pdf_text(tx_info, qr_y0 + 4.5, "GridSnap - Scan QR to shoot photo directly", 8.0, 0.15)
+    pdf_text(tx_info, qr_y0 + 9.2, "danimap27.github.io/gridsnap", 7.5, 0.25)
     pdf_text(tx_info, qr_y0 + 13.8, "Keep tool in clean white area | Shoot top-down (30-50 cm)", 6.8, 0.40)
 
     stream = "\n".join(ops).encode("latin-1")

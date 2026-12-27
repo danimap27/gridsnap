@@ -148,8 +148,15 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // Modals & Drawer planner
-  const [showCameraModal, setShowCameraModal] = useState(false);
+  // Modals & Drawer planner (auto-open guided camera when scanned from the printed sheet QR ?camera=1!)
+  const [showCameraModal, setShowCameraModal] = useState<boolean>(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return p.get('camera') === '1' || p.get('scan') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [showCornerModal, setShowCornerModal] = useState(false);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -1656,6 +1663,10 @@ export default function App() {
           onCaptureCanvas={(c) => {
             setShowCameraModal(false);
             runCalibrationOnCanvas(c, objectHeightMm, undefined, undefined, true);
+          }}
+          onFallbackFile={(f) => {
+            setShowCameraModal(false);
+            handleFileUpload(f);
           }}
           onClose={() => setShowCameraModal(false)}
         />

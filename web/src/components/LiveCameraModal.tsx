@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, X } from 'lucide-react';
+import { Camera, CheckCircle2, Smartphone, X } from 'lucide-react';
 import { detectArucoMarkers } from '../lib/aruco';
 import { Lang } from '../lib/types';
 import { STRINGS } from '../lib/i18n';
@@ -7,13 +7,15 @@ import { STRINGS } from '../lib/i18n';
 interface Props {
   lang: Lang;
   onCaptureCanvas: (canvas: HTMLCanvasElement) => void;
+  onFallbackFile?: (file: File) => void;
   onClose: () => void;
 }
 
-export function LiveCameraModal({ lang, onCaptureCanvas, onClose }: Props) {
+export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose }: Props) {
   const t = STRINGS[lang];
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
+  const nativeCamRef = useRef<HTMLInputElement>(null);
   const [err, setErr] = useState('');
   const [markersFound, setMarkersFound] = useState(0);
   const [tilt, setTilt] = useState<{ beta: number; gamma: number } | null>(null);
@@ -148,22 +150,46 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onClose }: Props) {
           </div>
         )}
 
-        <div className="flex justify-end gap-2">
-          <button
-            onClick={onClose}
-            className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-2 text-xs text-stone-300 cursor-pointer"
-          >
-            {t.cancel}
-          </button>
-          {!err && (
-            <button
-              onClick={handleSnap}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
-            >
-              <Camera className="h-4 w-4" />
-              {t.camShoot}
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {onFallbackFile && (
+            <>
+              <input
+                ref={nativeCamRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) onFallbackFile(f);
+                }}
+              />
+              <button
+                onClick={() => nativeCamRef.current?.click()}
+                className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-950 px-3 py-2 text-xs text-stone-200 hover:border-amber-500 cursor-pointer"
+              >
+                <Smartphone className="h-3.5 w-3.5 text-amber-400" />
+                {lang === 'es' ? 'Cámara nativa / Galería' : 'Native Camera / Gallery'}
+              </button>
+            </>
           )}
+          <div className="ml-auto flex gap-2">
+            <button
+              onClick={onClose}
+              className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-2 text-xs text-stone-300 cursor-pointer"
+            >
+              {t.cancel}
+            </button>
+            {!err && (
+              <button
+                onClick={handleSnap}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
+              >
+                <Camera className="h-4 w-4" />
+                {t.camShoot}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

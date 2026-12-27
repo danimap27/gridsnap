@@ -4,13 +4,14 @@ import { PaperType, SHEETS } from './types';
 import { getAruco6x6, getMarkerPositionsMm } from './aruco';
 
 export const GRIDSNAP_GITHUB_URL = 'https://github.com/danimap27/gridsnap';
+export const GRIDSNAP_CAMERA_QR_URL = 'https://danimap27.github.io/gridsnap/?camera=1';
 
 /**
  * Generates an exact 100%-scale A4 or US Letter calibration mat PDF right in the browser!
  * Identical coordinates to GridSnap Python calibration_sheet.py & MakerWorld 3D corner kit,
- * including a vector QR code linking to GitHub cleanly placed in the bottom margin.
+ * including a vector QR code that opens the web app directly in camera capture mode (?camera=1).
  */
-export function downloadCalibrationPdf(paper: PaperType = 'A4', qrUrl = GRIDSNAP_GITHUB_URL): void {
+export function downloadCalibrationPdf(paper: PaperType = 'A4', qrUrl = GRIDSNAP_CAMERA_QR_URL): void {
   const spec = SHEETS[paper];
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -95,16 +96,16 @@ export function downloadCalibrationPdf(paper: PaperType = 'A4', qrUrl = GRIDSNAP
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.setTextColor(35, 35, 35);
-  doc.text('GridSnap - Open Source (MIT)', txInfo, qrY0 + 4.5);
+  doc.text('GridSnap - Escanea el QR para hacer la foto', txInfo, qrY0 + 4.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(65, 65, 65);
-  doc.text('github.com/danimap27/gridsnap', txInfo, qrY0 + 9.2);
+  doc.text('danimap27.github.io/gridsnap', txInfo, qrY0 + 9.2);
 
   doc.setFontSize(6.8);
   doc.setTextColor(105, 105, 105);
-  doc.text('Objeto en zona blanca limpia | Foto cenital (30-50 cm)', txInfo, qrY0 + 13.8);
+  doc.text('Objeto en zona blanca | Foto cenital (30-50 cm) | MIT', txInfo, qrY0 + 13.8);
 
   doc.save(`GridSnap_Calibration_${spec.name}.pdf`);
 }
