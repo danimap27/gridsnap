@@ -584,18 +584,19 @@ function buildScoreMap(
           lum[pIdx + W - 1] + 2 * lum[pIdx + W] + lum[pIdx + W + 1];
         grad = Math.abs(gx) + Math.abs(gy);
       }
-      edgeWeightedHist[s] += 1 + Math.min(18, grad * 0.08);
+      // Cap histogram score at 120 so bright colored handles (255) never drag Otsu above silver metallic blades (~80)!
+      edgeWeightedHist[Math.min(120, s)] += 1 + Math.min(18, grad * 0.08);
     }
   }
 
-  // Edge-weighted Otsu threshold on scoreMap
+  // Edge-weighted Otsu threshold on scoreMap (shadow knee already suppresses cast shadows <= 32)
   let totalW = 0, sumAll = 0;
-  for (let i = 0; i < 256; i++) {
+  for (let i = 0; i <= 120; i++) {
     totalW += edgeWeightedHist[i];
     sumAll += i * edgeWeightedHist[i];
   }
-  let wB = 0, sumB_o = 0, maxVar = -1, bestT = 62;
-  for (let t = 34; t < 165; t++) {
+  let wB = 0, sumB_o = 0, maxVar = -1, bestT = 54;
+  for (let t = 36; t <= 92; t++) {
     wB += edgeWeightedHist[t];
     if (wB <= 0) continue;
     const wF = totalW - wB;
@@ -612,7 +613,7 @@ function buildScoreMap(
 
   return {
     scoreMap,
-    defaultThreshold: Math.max(42, Math.min(135, bestT)),
+    defaultThreshold: Math.max(44, Math.min(72, bestT)),
     resolvedBgMode,
     bgStats: { meanL, mx, my, slopeX, slopeY, bgR, bgG, bgB },
   };
