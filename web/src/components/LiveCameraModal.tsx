@@ -11,7 +11,7 @@ interface Props {
   onClose: () => void;
 }
 
-const REQUIRED_STABLE_FRAMES = 4; // ~0.95s steady lock before auto-shutter!
+const REQUIRED_STABLE_FRAMES = 2; // ~0.35s snappy lock before auto-shutter (like a document scanner!)
 
 function markerCenter(m: DetectedMarker): Point2D {
   return {
@@ -99,7 +99,7 @@ function validateFourMarkersGeometry(
 
   const ratioTB = topLen / Math.max(1, botLen);
   const ratioLR = leftLen / Math.max(1, rightLen);
-  if (ratioTB < 0.72 || ratioTB > 1.38 || ratioLR < 0.72 || ratioLR > 1.38) {
+  if (ratioTB < 0.66 || ratioTB > 1.50 || ratioLR < 0.66 || ratioLR > 1.50) {
     return {
       valid: false,
       ordered,
@@ -151,12 +151,13 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
     c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
     window.setTimeout(() => {
       onCaptureCanvas(c);
-    }, 140);
+    }, 60);
   }, [onCaptureCanvas]);
 
   useEffect(() => {
     let stream: MediaStream | null = null;
     let timer = 0;
+    let stopped = false;
 
     const start = async () => {
       try {
@@ -164,21 +165,28 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
           video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         });
+        if (stopped) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
 
-        // Live ArUco + stability probe every 240 ms
+        // Fast non-overlapping ArUco + stability probe every 140 ms (locks & shoots in ~0.35 s!)
         const probe = document.createElement('canvas');
         const pctx = probe.getContext('2d')!;
-        timer = window.setInterval(() => {
-          if (capturedRef.current) return;
+        const tick = () => {
+          if (stopped || capturedRef.current) return;
           const v = videoRef.current;
           const ov = overlayRef.current;
-          if (!v || !ov || v.videoWidth < 100) return;
+          if (!v || !ov || v.videoWidth < 100) {
+            timer = window.setTimeout(tick, 140);
+            return;
+          }
 
-          const s = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+          const s = Math.min(1, 960 / Math.max(v.videoWidth, v.videoHeight));
           probe.width = Math.round(v.videoWidth * s);
           probe.height = Math.round(v.videoHeight * s);
           pctx.drawImage(v, 0, 0, probe.width, probe.height);
@@ -203,7 +211,7 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             octx.lineTo(m2.corners[2].x, m2.corners[2].y);
             octx.lineTo(m3.corners[3].x, m3.corners[3].y);
             octx.closePath();
-            octx.fillStyle = check.valid ? 'rgba(16, 185, 129, 0.10)' : 'rgba(245, 158, 11, 0.08)';
+            octx.fillStyle = check.valid ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.08)';
             octx.fill();
             octx.strokeStyle = check.valid ? '#10b981' : '#f59e0b';
             octx.lineWidth = 3;
@@ -221,25 +229,27 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             octx.stroke();
           }
 
-          // Check gyro tilt + motion stability for Auto-Capture
+          // Check gyro tilt (homography + 3D parallax handles up to 20° cleanly!) + hand stability
           const curTilt = tiltRef.current ? Math.hypot(tiltRef.current.beta, tiltRef.current.gamma) : null;
-          const tiltOk = curTilt === null || curTilt <= 8.5;
+          const tiltOk = curTilt === null || curTilt <= 20;
 
           if (check.valid && check.centers) {
             if (!tiltOk) {
               stableRef.current = 0;
               setStableCount(0);
-              setGuideHint(lang === 'es' ? 'Nivela un poco más el móvil' : 'Hold phone slightly flatter');
+              setGuideHint(lang === 'es' ? 'Pon el móvil un poco más paralelo' : 'Hold phone slightly flatter');
               prevCentersRef.current = check.centers;
+              timer = window.setTimeout(tick, 140);
               return;
             }
             const prev = prevCentersRef.current;
-            let steady = false;
+            let steady = true;
             if (prev && prev.length === 4) {
               const maxDrift = Math.max(
                 ...check.centers.map((c, i) => Math.hypot(c.x - prev[i].x, c.y - prev[i].y))
               );
-              steady = maxDrift <= 10.5;
+              // 24 px drift tolerance at 960 px (~2.5% frame) ignores natural hand tremor while stopping motion blur!
+              steady = maxDrift <= 24;
             }
             prevCentersRef.current = check.centers;
 
@@ -249,27 +259,31 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
               if (autoCaptureRef.current) {
                 setGuideHint(
                   lang === 'es'
-                    ? `¡4/4 encuadrados! Mantén quieto (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
-                    : `4/4 locked! Hold steady (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
+                    ? `¡4/4 listos! Disparando (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
+                    : `4/4 locked! Shooting (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
                 );
                 if (stableRef.current >= REQUIRED_STABLE_FRAMES) {
                   triggerCapture();
+                  return;
                 }
               } else {
                 setGuideHint(lang === 'es' ? '¡4/4 listos! Pulsa Capturar' : '4/4 ready! Tap Capture');
               }
             } else {
-              stableRef.current = 1;
-              setStableCount(1);
-              setGuideHint(lang === 'es' ? 'Quieto un segundo...' : 'Hold still...');
+              stableRef.current = Math.max(1, stableRef.current - 1);
+              setStableCount(stableRef.current);
+              setGuideHint(lang === 'es' ? 'Quieto un instante...' : 'Hold still...');
             }
           } else {
-            stableRef.current = 0;
-            prevCentersRef.current = null;
-            setStableCount(0);
+            // Graceful decay on 1 single flickered frame (3/4) so hand autofocus hunting never resets everything to 0!
+            stableRef.current = found.length === 3 ? Math.max(0, stableRef.current - 1) : 0;
+            if (found.length < 3) prevCentersRef.current = null;
+            setStableCount(stableRef.current);
             setGuideHint(lang === 'es' ? (check.hintEs ?? '') : (check.hintEn ?? ''));
           }
-        }, 240);
+          timer = window.setTimeout(tick, 140);
+        };
+        timer = window.setTimeout(tick, 140);
       } catch {
         setErr(t.camStartErr);
       }
@@ -284,14 +298,15 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
     window.addEventListener('deviceorientation', onOrient);
 
     return () => {
-      window.clearInterval(timer);
+      stopped = true;
+      window.clearTimeout(timer);
       window.removeEventListener('deviceorientation', onOrient);
       stream?.getTracks().forEach((tr) => tr.stop());
     };
   }, [lang, t.camStartErr, triggerCapture]);
 
   const tiltDeg = tilt ? Math.hypot(tilt.beta, tilt.gamma) : null;
-  const isLevel = tiltDeg === null || tiltDeg <= 6.0;
+  const isLevel = tiltDeg === null || tiltDeg <= 12.0;
   const lockPct = Math.min(100, Math.round((stableCount / REQUIRED_STABLE_FRAMES) * 100));
 
   return (
@@ -322,7 +337,13 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
           <div className="rounded-xl border border-red-800/70 bg-red-950/50 p-4 text-xs text-red-200">{err}</div>
         ) : (
           <div className="relative overflow-hidden rounded-xl bg-black">
-            <video ref={videoRef} playsInline muted className="max-h-[60vh] w-full object-contain" />
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              onClick={triggerCapture}
+              className="max-h-[60vh] w-full object-contain cursor-pointer"
+            />
             <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full object-contain" />
 
             {/* White shutter blink on auto-capture */}
