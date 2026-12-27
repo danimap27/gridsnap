@@ -1,4 +1,4 @@
-import { BgMode, CameraPose, ContourSnapMode, FingerNotch, PaperType, Point2D, SHEETS, ToolTrace } from './types';
+import { BgMode, CameraPose, ContourSnapMode, FingerNotch, PaperType, Point2D, ShadowSample, SHEETS, ToolTrace } from './types';
 import {
   applyHomography,
   computeHomography,
@@ -340,6 +340,21 @@ export interface RectifiedWorkspace {
   manualCornersPx?: Point2D[];
   /** Detected background polarity */
   resolvedBgMode: 'light' | 'dark';
+  /** Anti-shadow strength (0..100) */
+  shadowRejection: number;
+  /** User-clicked shadow samples to exclude across the whole ROI */
+  shadowSamples: ShadowSample[];
+  /** Background illumination plane + chromaticity for eyedropper sampling */
+  bgStats: {
+    meanL: number;
+    mx: number;
+    my: number;
+    slopeX: number;
+    slopeY: number;
+    bgR: number;
+    bgG: number;
+    bgB: number;
+  };
   /** Full rectified sheet canvas at `pxPerMm` resolution */
   sheetCanvas: HTMLCanvasElement;
   /** Cropped clean interior workspace ImageData + offsets in sheet mm */
@@ -411,74 +426,181 @@ function warpImageToSheet(
   return outCanvas;
 }
 
-/** Fast sRGB -> approximate CIE LAB luminance & chroma for shadow suppression. */
-function rgbToLabApprox(r: number, g: number, b: number): [number, number, number] {
-  const L = 0.299 * r + 0.587 * g + 0.114 * b;
-  const A = (r - g) * 0.7 + 128;
-  const B = ((r + g) * 0.5 - b) * 0.7 + 128;
-  return [L, A, B];
-}
-
+/**
+ * Illumination-invariant chromaticity + blue-shadow discount + non-linear shadow knee
+ * + gradient-weighted auto-threshold + user eyedropper shadow exclusion!
+ */
 function buildScoreMap(
   roi: ImageData,
   pxPerMm: number,
-  bgMode: BgMode = 'auto'
-): { scoreMap: Uint8Array; defaultThreshold: number; resolvedBgMode: 'light' | 'dark' } {
+  bgMode: BgMode = 'auto',
+  shadowRejection = 65,
+  shadowSamples: ShadowSample[] = []
+): {
+  scoreMap: Uint8Array;
+  defaultThreshold: number;
+  resolvedBgMode: 'light' | 'dark';
+  bgStats: RectifiedWorkspace['bgStats'];
+} {
   const { width: W, height: H, data } = roi;
   const border = Math.max(6, Math.round(2.5 * pxPerMm));
-  // Estimate background L/A/B from border pixels + linear illumination gradient on L
-  let sumX = 0, sumY = 0, sumXX = 0, sumYY = 0, sumXY = 0, sumL = 0, sumXL = 0, sumYL = 0;
-  let sumA = 0, sumB = 0, n = 0;
 
+  // Collect border samples and filter out darker shadow outliers (keep top 65% brightest for light paper!)
+  const borderPts: { x: number; y: number; r: number; g: number; b: number; L: number }[] = [];
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       if (y >= border && y < H - border && x >= border && x < W - border) continue;
       const idx = (y * W + x) * 4;
-      const [L, A, B] = rgbToLabApprox(data[idx], data[idx + 1], data[idx + 2]);
-      sumX += x; sumY += y; sumXX += x * x; sumYY += y * y; sumXY += x * y;
-      sumL += L; sumXL += x * L; sumYL += y * L;
-      sumA += A; sumB += B; n++;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      const L = 0.299 * r + 0.587 * g + 0.114 * b;
+      borderPts.push({ x, y, r, g, b, L });
     }
   }
-  const bgA = sumA / Math.max(1, n);
-  const bgB = sumB / Math.max(1, n);
-  // Fit plane L = a*x + b*y + c via 3x3 normal equations
-  const meanL = sumL / Math.max(1, n);
-  const resolvedBgMode: 'light' | 'dark' = bgMode === 'auto' ? (meanL < 125 ? 'dark' : 'light') : bgMode;
-  const mx = sumX / Math.max(1, n);
-  const my = sumY / Math.max(1, n);
-  const vx = sumXX / Math.max(1, n) - mx * mx;
-  const vy = sumYY / Math.max(1, n) - my * my;
-  const slopeX = vx > 1 ? (sumXL / n - mx * meanL) / vx : 0;
-  const slopeY = vy > 1 ? (sumYL / n - my * meanL) / vy : 0;
+
+  // Initial median L decides light vs dark mat cleanly
+  const sortedL = borderPts.map((p) => p.L).sort((a, b) => a - b);
+  const medianL = sortedL[Math.floor(sortedL.length * 0.5)] ?? 220;
+  const resolvedBgMode: 'light' | 'dark' = bgMode === 'auto' ? (medianL < 125 ? 'dark' : 'light') : bgMode;
+
+  // Use clean lit paper pixels (above 35th percentile for light paper, or below 65th for dark mat)
+  const cutoffL =
+    resolvedBgMode === 'light'
+      ? sortedL[Math.floor(sortedL.length * 0.35)] ?? medianL
+      : sortedL[Math.floor(sortedL.length * 0.65)] ?? medianL;
+
+  let sumX = 0, sumY = 0, sumXX = 0, sumYY = 0, sumL = 0, sumXL = 0, sumYL = 0;
+  let sumR = 0, sumG = 0, sumB = 0, n = 0;
+  for (const p of borderPts) {
+    if (resolvedBgMode === 'light' ? p.L < cutoffL : p.L > cutoffL) continue;
+    sumX += p.x; sumY += p.y; sumXX += p.x * p.x; sumYY += p.y * p.y;
+    sumL += p.L; sumXL += p.x * p.L; sumYL += p.y * p.L;
+    sumR += p.r; sumG += p.g; sumB += p.b;
+    n++;
+  }
+  const cnt = Math.max(1, n);
+  const meanL = sumL / cnt;
+  const mx = sumX / cnt;
+  const my = sumY / cnt;
+  const vx = sumXX / cnt - mx * mx;
+  const vy = sumYY / cnt - my * my;
+  const slopeX = vx > 1 ? (sumXL / cnt - mx * meanL) / vx : 0;
+  const slopeY = vy > 1 ? (sumYL / cnt - my * meanL) / vy : 0;
+
+  const avgR = sumR / cnt, avgG = sumG / cnt, avgB = sumB / cnt;
+  const bgSum = avgR + avgG + avgB + 1;
+  const bgR = avgR / bgSum;
+  const bgG = avgG / bgSum;
+  const bgB = avgB / bgSum;
+
+  // Precompute luminance plane for fast Sobel gradient (sharp physical edges vs blurry shadows)
+  const lum = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const k = i * 4;
+    lum[i] = 0.299 * data[k] + 0.587 * data[k + 1] + 0.114 * data[k + 2];
+  }
+
+  const rej = Math.max(0, Math.min(100, shadowRejection)) / 100;
+  // Shadow knee: at rej=0 -> 0.08; at rej=0.65 -> 0.37 (rejects up to 37% gray cast shadows); at rej=1.0 -> 0.54!
+  const shadowKnee = 0.08 + rej * 0.46;
 
   const scoreMap = new Uint8Array(W * H);
-  const hist = new Uint32Array(256);
+  const edgeWeightedHist = new Float64Array(256);
+
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
-      const idx = (y * W + x) * 4;
-      const [L, A, B] = rgbToLabApprox(data[idx], data[idx + 1], data[idx + 2]);
-      const expectedL = meanL + slopeX * (x - mx) + slopeY * (y - my);
-      // Light background (paper): tools are darker than paper; Dark mat: shiny/white tools are brighter or higher contrast!
-      const dL = resolvedBgMode === 'dark' ? Math.max(0, L - expectedL) : Math.max(0, expectedL - L);
-      const dAB = Math.hypot(A - bgA, B - bgB);
-      const s = Math.min(255, Math.round(Math.max(dL * 0.95 + dAB * 2.1, dAB * 2.8) * 1.6));
-      scoreMap[y * W + x] = s;
-      hist[s]++;
+      const pIdx = y * W + x;
+      const idx = pIdx * 4;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      const L = lum[pIdx];
+      const expectedL = Math.max(30, Math.min(255, meanL + slopeX * (x - mx) + slopeY * (y - my)));
+
+      // 1. Illumination-invariant normalized chromaticity difference
+      const sum = r + g + b + 3;
+      const nr = (r + 1) / sum;
+      const ng = (g + 1) / sum;
+      const nb = (b + 1) / sum;
+      let dr = nr - bgR;
+      const dg = ng - bgG;
+      let db = nb - bgB;
+
+      // Discount classic indoor Rayleigh cool-blue cast shadow tint (slight -R, +B, ~0 G)
+      if (resolvedBgMode === 'light' && rej > 0.15 && dr <= 0.008 && db >= -0.005 && db < 0.065 && Math.abs(dg) < 0.018) {
+        const coolMag = Math.min(-Math.min(0, dr), Math.max(0, db));
+        const damp = coolMag * (0.72 * rej);
+        dr += damp;
+        db -= damp;
+      }
+
+      // Attenuate noisy chromaticity on very dark pixels (sensor noise at low RGB)
+      const chromaTrust = Math.min(1, sum / 110);
+      const chromaDist = Math.hypot(dr, dg, db) * chromaTrust;
+      // Scale chromaticity into 0..255 score (a colored tool easily hits 75..255, gray shadow stays < 20!)
+      const chromaScore = Math.min(255, Math.max(0, (chromaDist - 0.012) * 1650));
+
+      // 2. Relative darkness ratio (independent of absolute room brightness!)
+      const relDark =
+        resolvedBgMode === 'dark'
+          ? Math.max(0, (L - expectedL) / Math.max(35, 255 - expectedL))
+          : Math.max(0, (expectedL - L) / Math.max(40, expectedL));
+
+      // 3. Check user-clicked shadow eyedropper exclusions!
+      let excludedBySample = false;
+      if (shadowSamples.length > 0 && chromaScore < 85) {
+        for (const smp of shadowSamples) {
+          const cDist = Math.hypot(nr - smp.nr, ng - smp.ng, nb - smp.nb);
+          if (cDist < 0.036 && relDark <= smp.relDark + 0.085) {
+            excludedBySample = true;
+            break;
+          }
+        }
+      }
+
+      let darkScore = 0;
+      if (!excludedBySample) {
+        if (relDark <= shadowKnee) {
+          // Strongly suppress soft/medium cast shadows in the gray penumbra zone
+          const ratio = relDark / Math.max(0.05, shadowKnee);
+          darkScore = Math.pow(ratio, 2.7) * 32;
+        } else {
+          // Steep ramp for genuine dark/gray/black tools darker than shadow ceiling
+          darkScore = 32 + ((relDark - shadowKnee) / Math.max(0.18, 0.42 - 0.12 * rej)) * 223;
+        }
+      }
+
+      // Combine: chromaticity bypasses shadow knee so bright colored tools NEVER vanish!
+      const rawScore = excludedBySample ? Math.min(28, chromaScore * 0.45) : Math.max(chromaScore, darkScore);
+      const s = Math.min(255, Math.max(0, Math.round(rawScore)));
+      scoreMap[pIdx] = s;
+
+      // Fast Sobel gradient for edge-weighted Otsu threshold (locks onto sharp tool edges, ignores soft shadows!)
+      let grad = 0;
+      if (x > 0 && x < W - 1 && y > 0 && y < H - 1) {
+        const gx =
+          -lum[pIdx - W - 1] + lum[pIdx - W + 1] -
+          2 * lum[pIdx - 1] + 2 * lum[pIdx + 1] -
+          lum[pIdx + W - 1] + lum[pIdx + W + 1];
+        const gy =
+          -lum[pIdx - W - 1] - 2 * lum[pIdx - W] - lum[pIdx - W + 1] +
+          lum[pIdx + W - 1] + 2 * lum[pIdx + W] + lum[pIdx + W + 1];
+        grad = Math.abs(gx) + Math.abs(gy);
+      }
+      edgeWeightedHist[s] += 1 + Math.min(18, grad * 0.08);
     }
   }
 
-  // Otsu threshold on scoreMap
-  const total = W * H;
-  let sumAll = 0;
-  for (let i = 0; i < 256; i++) sumAll += i * hist[i];
-  let wB = 0, sumB_o = 0, maxVar = -1, bestT = 55;
-  for (let t = 28; t < 160; t++) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = total - wB;
-    if (wF === 0) break;
-    sumB_o += t * hist[t];
+  // Edge-weighted Otsu threshold on scoreMap
+  let totalW = 0, sumAll = 0;
+  for (let i = 0; i < 256; i++) {
+    totalW += edgeWeightedHist[i];
+    sumAll += i * edgeWeightedHist[i];
+  }
+  let wB = 0, sumB_o = 0, maxVar = -1, bestT = 62;
+  for (let t = 34; t < 165; t++) {
+    wB += edgeWeightedHist[t];
+    if (wB <= 0) continue;
+    const wF = totalW - wB;
+    if (wF <= 0) break;
+    sumB_o += t * edgeWeightedHist[t];
     const mB = sumB_o / wB;
     const mF = (sumAll - sumB_o) / wF;
     const v = wB * wF * (mB - mF) * (mB - mF);
@@ -487,14 +609,88 @@ function buildScoreMap(
       bestT = t;
     }
   }
-  return { scoreMap, defaultThreshold: Math.max(36, Math.min(130, bestT)), resolvedBgMode };
+
+  return {
+    scoreMap,
+    defaultThreshold: Math.max(42, Math.min(135, bestT)),
+    resolvedBgMode,
+    bgStats: { meanL, mx, my, slopeX, slopeY, bgR, bgG, bgB },
+  };
+}
+
+/** Sample a 9×9 patch on the rectified ROI where the user clicked a cast shadow! */
+export function sampleShadowAtRoiPixel(ws: RectifiedWorkspace, px: number, py: number): ShadowSample {
+  const { width: W, height: H, data } = ws.roiData;
+  const { meanL, mx, my, slopeX, slopeY } = ws.bgStats;
+  const rad = 4;
+  let sumNr = 0, sumNg = 0, sumNb = 0, maxRelDark = 0, sumRelDark = 0, cnt = 0;
+
+  for (let y = Math.max(0, py - rad); y <= Math.min(H - 1, py + rad); y++) {
+    for (let x = Math.max(0, px - rad); x <= Math.min(W - 1, px + rad); x++) {
+      const idx = (y * W + x) * 4;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      const sum = r + g + b + 3;
+      sumNr += (r + 1) / sum;
+      sumNg += (g + 1) / sum;
+      sumNb += (b + 1) / sum;
+      const L = 0.299 * r + 0.587 * g + 0.114 * b;
+      const expectedL = Math.max(30, Math.min(255, meanL + slopeX * (x - mx) + slopeY * (y - my)));
+      const rd =
+        ws.resolvedBgMode === 'dark'
+          ? Math.max(0, (L - expectedL) / Math.max(35, 255 - expectedL))
+          : Math.max(0, (expectedL - L) / Math.max(40, expectedL));
+      sumRelDark += rd;
+      if (rd > maxRelDark) maxRelDark = rd;
+      cnt++;
+    }
+  }
+  const n = Math.max(1, cnt);
+  return {
+    nr: sumNr / n,
+    ng: sumNg / n,
+    nb: sumNb / n,
+    // Blend mean and 90% max so slightly darker neighboring pixels in the same shadow vanish too
+    relDark: (sumRelDark / n) * 0.5 + maxRelDark * 0.5,
+  };
+}
+
+/** Fill enclosed interior holes (e.g., shiny specular highlights inside metallic tools) while keeping exterior shadows out! */
+function fillInteriorHoles(mask: Uint8Array, W: number, H: number): Uint8Array {
+  const visited = new Uint8Array(W * H);
+  const qx = new Int32Array(W * H);
+  const qy = new Int32Array(W * H);
+  let qh = 0, qt = 0;
+
+  const enqueue = (x: number, y: number) => {
+    const p = y * W + x;
+    if (mask[p] === 0 && visited[p] === 0) {
+      visited[p] = 1;
+      qx[qt] = x; qy[qt] = y; qt++;
+    }
+  };
+
+  for (let x = 0; x < W; x++) { enqueue(x, 0); enqueue(x, H - 1); }
+  for (let y = 0; y < H; y++) { enqueue(0, y); enqueue(W - 1, y); }
+
+  while (qh < qt) {
+    const cx = qx[qh], cy = qy[qh]; qh++;
+    if (cx > 0) enqueue(cx - 1, cy);
+    if (cx < W - 1) enqueue(cx + 1, cy);
+    if (cy > 0) enqueue(cx, cy - 1);
+    if (cy < H - 1) enqueue(cx, cy + 1);
+  }
+
+  const out = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    out[i] = visited[i] ? 0 : 1;
+  }
+  return out;
 }
 
 export function thresholdAndCleanMask(scoreMap: Uint8Array, W: number, H: number, threshold: number): Uint8Array {
   const m = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) m[i] = scoreMap[i] >= threshold ? 1 : 0;
 
-  // Fast separable box dilate/erode (morphological close -> open to remove noise & fill glints)
   const morph = (src: Uint8Array, rad: number, isDilate: boolean): Uint8Array => {
     const tmp = new Uint8Array(W * H);
     const out = new Uint8Array(W * H);
@@ -519,10 +715,12 @@ export function thresholdAndCleanMask(scoreMap: Uint8Array, W: number, H: number
     return out;
   };
 
-  let clean = morph(m, 3, true);
-  clean = morph(clean, 3, false);
+  // Close tiny gaps, open thin shadow wisps, then fill interior specular glints!
+  let clean = morph(m, 2, true);
+  clean = morph(clean, 2, false);
   clean = morph(clean, 2, false);
   clean = morph(clean, 2, true);
+  clean = fillInteriorHoles(clean, W, H);
   return clean;
 }
 
@@ -601,7 +799,8 @@ export function calibrateAndRectifyPhoto(
   paper: PaperType,
   manualCornersPx?: Point2D[],
   pxPerMm = 4.5,
-  bgMode: BgMode = 'auto'
+  bgMode: BgMode = 'auto',
+  shadowRejection = 65
 ): RectifiedWorkspace {
   const ctx = sourceCanvas.getContext('2d')!;
   const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
@@ -666,7 +865,13 @@ export function calibrateAndRectifyPhoto(
   const rh = Math.round((spec.heightMm - 2 * padY) * pxPerMm);
 
   const roiData = sheetCanvas.getContext('2d')!.getImageData(rx, ry, rw, rh);
-  const { scoreMap, defaultThreshold, resolvedBgMode } = buildScoreMap(roiData, pxPerMm, bgMode);
+  const { scoreMap, defaultThreshold, resolvedBgMode, bgStats } = buildScoreMap(
+    roiData,
+    pxPerMm,
+    bgMode,
+    shadowRejection,
+    []
+  );
   const mask = thresholdAndCleanMask(scoreMap, rw, rh, defaultThreshold);
 
   return {
@@ -674,6 +879,9 @@ export function calibrateAndRectifyPhoto(
     sourceCanvas,
     manualCornersPx,
     resolvedBgMode,
+    shadowRejection,
+    shadowSamples: [],
+    bgStats,
     sheetCanvas,
     roiData,
     roiOffsetMm: { x: padX, y: padY },
@@ -684,11 +892,22 @@ export function calibrateAndRectifyPhoto(
   };
 }
 
-/** Re-score existing rectified ROI when user switches Light / Dark mat mode. */
-export function rescoreWorkspaceBg(ws: RectifiedWorkspace, bgMode: BgMode): RectifiedWorkspace {
-  const { scoreMap, defaultThreshold, resolvedBgMode } = buildScoreMap(ws.roiData, ws.pxPerMm, bgMode);
+/** Re-score existing rectified ROI when user changes Light/Dark mat mode, Anti-Shadow slider, or Shadow Eyedropper picks. */
+export function rescoreWorkspaceBg(
+  ws: RectifiedWorkspace,
+  bgMode: BgMode,
+  shadowRejection = ws.shadowRejection,
+  shadowSamples = ws.shadowSamples
+): RectifiedWorkspace {
+  const { scoreMap, defaultThreshold, resolvedBgMode, bgStats } = buildScoreMap(
+    ws.roiData,
+    ws.pxPerMm,
+    bgMode,
+    shadowRejection,
+    shadowSamples
+  );
   const mask = thresholdAndCleanMask(scoreMap, ws.roiData.width, ws.roiData.height, defaultThreshold);
-  return { ...ws, scoreMap, defaultThreshold, resolvedBgMode, mask };
+  return { ...ws, scoreMap, defaultThreshold, resolvedBgMode, bgStats, shadowRejection, shadowSamples, mask };
 }
 
 /** Convert current binary mask into clean parallax-corrected & printer-scale-calibrated ToolTrace objects. */

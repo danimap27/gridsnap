@@ -19,6 +19,7 @@ import {
   LayoutGrid,
   Magnet,
   Package,
+  Pipette,
   Plus,
   RotateCw,
   Ruler,
@@ -53,6 +54,7 @@ import {
   recomputeToolParallax,
   RectifiedWorkspace,
   rescoreWorkspaceBg,
+  sampleShadowAtRoiPixel,
   thresholdAndCleanMask,
 } from './lib/vision';
 import {
@@ -122,10 +124,11 @@ export default function App() {
   const [measuredBarInput, setMeasuredBarInput] = useState<string>('100');
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
+  const [shadowRejection, setShadowRejection] = useState<number>(65);
   const [threshold, setThreshold] = useState<number>(58);
   const [objectHeightMm, setObjectHeightMm] = useState<number>(22);
   const [parallaxRatio, setParallaxRatio] = useState<number>(1.0);
-  const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase'>('none');
+  const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase' | 'sample_shadow'>('none');
   const [brushRadiusMm, setBrushRadiusMm] = useState<number>(4);
 
   const [scannedTools, setScannedTools] = useState<ToolTrace[]>([]);
@@ -191,7 +194,7 @@ export default function App() {
     setErrorMsg('');
     try {
       const s = scaleOverride ?? paperScale;
-      const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode);
+      const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode, shadowRejection);
       setWorkspace(ws);
       setThreshold(ws.defaultThreshold);
       const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s, contourMode);
@@ -245,7 +248,43 @@ export default function App() {
   const handleBgModeChange = (nextBg: BgMode) => {
     setBgMode(nextBg);
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, nextBg);
+    const updatedWs = rescoreWorkspaceBg(workspace, nextBg, shadowRejection, workspace.shadowSamples);
+    setWorkspace(updatedWs);
+    setThreshold(updatedWs.defaultThreshold);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+    setScannedTools(extracted);
+    setPlateTools(extracted);
+  };
+
+  // Live Anti-Shadow Chromaticity Filter strength (0..100%)
+  const handleShadowRejectionChange = (nextRej: number) => {
+    setShadowRejection(nextRej);
+    if (!workspace) return;
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, nextRej, workspace.shadowSamples);
+    setWorkspace(updatedWs);
+    setThreshold(updatedWs.defaultThreshold);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+    setScannedTools(extracted);
+    setPlateTools(extracted);
+  };
+
+  // Eyedropper click on a cast shadow in the 2D photo -> excludes that shadow tint/brightness everywhere!
+  const handlePickShadowPixel = (px: number, py: number) => {
+    if (!workspace) return;
+    const sample = sampleShadowAtRoiPixel(workspace, px, py);
+    const nextSamples = [...workspace.shadowSamples, sample];
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, nextSamples);
+    setWorkspace(updatedWs);
+    setThreshold(updatedWs.defaultThreshold);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+    setScannedTools(extracted);
+    setPlateTools(extracted);
+    setBrushMode('none');
+  };
+
+  const handleClearShadowSamples = () => {
+    if (!workspace) return;
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, []);
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -739,6 +778,52 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Anti-Shadow Chromaticity Filter + Eyedropper */}
+              <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-2.5 space-y-2">
+                <div>
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="font-medium text-sky-200">{t.shadowFilter}</span>
+                    <span className="font-mono text-sky-300">{shadowRejection}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={shadowRejection}
+                    onChange={(e) => handleShadowRejectionChange(Number(e.target.value))}
+                    className="w-full"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    disabled={!workspace}
+                    onClick={() => {
+                      if (activeView === '3d' || activeView === 'layout') setActiveView('split');
+                      setBrushMode(brushMode === 'sample_shadow' ? 'none' : 'sample_shadow');
+                    }}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-40 ${
+                      brushMode === 'sample_shadow'
+                        ? 'border-sky-400 bg-sky-500 text-stone-950 font-semibold'
+                        : 'border-sky-500/40 bg-stone-950 text-sky-200 hover:bg-sky-950/60'
+                    }`}
+                  >
+                    <Pipette className="h-3.5 w-3.5" />
+                    {t.sampleShadowBtn}
+                    {workspace && workspace.shadowSamples.length > 0 ? ` (${workspace.shadowSamples.length})` : ''}
+                  </button>
+                  {workspace && workspace.shadowSamples.length > 0 && (
+                    <button
+                      onClick={handleClearShadowSamples}
+                      className="rounded-md border border-stone-700 bg-stone-950 px-2 py-1.5 text-[10px] text-stone-300 hover:text-stone-100 cursor-pointer"
+                    >
+                      {t.clearShadowSamples}
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10px] text-stone-400">{t.shadowTip}</p>
+              </div>
+
               <div>
                 <div className="mb-1 flex justify-between">
                   <span className="text-stone-300">{t.shadowThresh}</span>
@@ -747,7 +832,7 @@ export default function App() {
                 <input
                   type="range"
                   min={22}
-                  max={150}
+                  max={180}
                   value={threshold}
                   disabled={!workspace}
                   onChange={(e) => handleThresholdChange(Number(e.target.value))}
@@ -810,7 +895,7 @@ export default function App() {
                   </button>
                 </div>
               </div>
-              {brushMode !== 'none' && (
+              {brushMode !== 'none' && brushMode !== 'sample_shadow' && (
                 <div className="flex items-center gap-2 text-[11px] text-stone-400">
                   <span>{t.brushRadius}</span>
                   <input
@@ -1507,6 +1592,7 @@ export default function App() {
                     paperScale={paperScale}
                     lang={lang}
                     onMaskStrokeEnd={handleMaskStrokeEnd}
+                    onPickShadowPixel={handlePickShadowPixel}
                   />
                 ) : (
                   <PlateLayoutEditor2D
@@ -1531,6 +1617,7 @@ export default function App() {
                   paperScale={paperScale}
                   lang={lang}
                   onMaskStrokeEnd={handleMaskStrokeEnd}
+                  onPickShadowPixel={handlePickShadowPixel}
                 />
               </div>
             )}

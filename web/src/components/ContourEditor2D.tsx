@@ -6,12 +6,13 @@ import { STRINGS } from '../lib/i18n';
 interface Props {
   workspace: RectifiedWorkspace | null;
   tools: ToolTrace[];
-  brushMode: 'none' | 'add' | 'erase';
+  brushMode: 'none' | 'add' | 'erase' | 'sample_shadow';
   brushRadiusMm: number;
   showFingerNotches: boolean;
   paperScale?: number;
   lang?: Lang;
   onMaskStrokeEnd: () => void;
+  onPickShadowPixel?: (px: number, py: number) => void;
 }
 
 export function ContourEditor2D({
@@ -23,6 +24,7 @@ export function ContourEditor2D({
   paperScale = 1.0,
   lang = 'es',
   onMaskStrokeEnd,
+  onPickShadowPixel,
 }: Props) {
   const t = STRINGS[lang];
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -174,6 +176,14 @@ export function ContourEditor2D({
         }`}
         onPointerDown={(e) => {
           if (brushMode === 'none') return;
+          if (brushMode === 'sample_shadow') {
+            if (!workspace || !canvasRef.current || !onPickShadowPixel) return;
+            const rect = canvasRef.current.getBoundingClientRect();
+            const px = Math.round(((e.clientX - rect.left) / rect.width) * workspace.roiData.width);
+            const py = Math.round(((e.clientY - rect.top) / rect.height) * workspace.roiData.height);
+            onPickShadowPixel(px, py);
+            return;
+          }
           setDrawing(true);
           e.currentTarget.setPointerCapture(e.pointerId);
           paintAt(e.clientX, e.clientY);
@@ -188,6 +198,13 @@ export function ContourEditor2D({
           }
         }}
       />
+      {brushMode === 'sample_shadow' && (
+        <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-lg border border-sky-400/70 bg-sky-950/90 px-3 py-1.5 text-xs font-medium text-sky-100 shadow-lg">
+          {lang === 'es'
+            ? '🎯 Haz clic sobre la sombra gris en la foto para eliminarla'
+            : '🎯 Click directly on the gray shadow in the photo to remove it'}
+        </div>
+      )}
       <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-2 text-[11px] font-mono">
         <span className="rounded bg-stone-950/85 px-2 py-0.5 text-amber-300 border border-amber-500/40">
           ▬ Contorno corregido

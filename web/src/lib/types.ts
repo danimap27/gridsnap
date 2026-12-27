@@ -16,6 +16,15 @@ export interface FingerNotch {
   radius: number;
 }
 
+export interface ShadowSample {
+  /** Normalized RGB chromaticity of the clicked shadow patch */
+  nr: number;
+  ng: number;
+  nb: number;
+  /** Relative darkness (0..1) of the clicked shadow patch */
+  relDark: number;
+}
+
 export interface SheetSpec {
   name: PaperType;
   widthMm: number;
