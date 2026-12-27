@@ -10,10 +10,12 @@ Free, zero-paywall, 100% browser-based tool + 3D-printable MakerWorld calibratio
 |---|---|---|
 | **Price / Limits** | **\$0, unlimited, no account** | Paywalls after 2–3 traces (\$8/mo) |
 | **3D Parallax Correction** | **Exact ray-plane projection (`solvePnP` / Zhang pose)** | Ignored (`+4` to `+8 mm` bloat on tall tools!) |
-| **Clean Workspace + Scale Calib.** | Pure white center + 4 corner ArUco `DICT_4X4_50` + live `100 mm` printed bar scale input | Printed grids cause noisy contours & 96% scaling bugs |
-| **Multicolor Shadowboard & Labels (3MF)** | Built-in `0.6 mm` contrast floor + front word/number labels (flush or `+0.6 mm` raised, 2nd or 3rd extruder) | Manual CAD editing |
+| **Clean Workspace + Scale Calib.** | Pure white center + 4 corner ArUco `DICT_4X4_50` + live `100 mm` printed bar scale input + dark cutting-mat mode for shiny metal tools | Printed grids cause noisy contours & 96% scaling bugs |
+| **AR Guided Camera & Manual Corners** | Live spirit-level & real-time ArUco viewfinder + draggable 4-corner loupe fallback (PWA installable) | Static upload only |
+| **Multicolor Shadowboard & Labels (3MF)** | Built-in `0.6 mm` contrast floor + front/back rim or **inside-cavity per-tool labels** (flush or `+0.6 mm` raised, 2nd or 3rd extruder, OrcaSlicer `<components>` assembly) | Manual CAD editing |
+| **Pro Gridfinity CAD** | 45° top entry chamfer, per-tool custom depth, interactive 2D layout & draggable finger scoops, auto-pack, bonus spare-parts pocket (PLA saver), matching Baseplate STL & IKEA drawer spacers | Basic single-depth cutouts |
 | **3-Min Fit-Test Ring** | 1-click `2.6 mm` test perimeter (~2 g) | Not available |
-| **Multi-Format Export** | **STL, 2-color 3MF, 1:1 SVG (Cricut/Laser), Auto-Split Dovetail** | STL only or Pro tier |
+| **Multi-Format Export & Portable JSON** | **STL, 2/3-Color 3MF, Baseplate STL, 1:1 SVG (Cricut/Laser), Auto-Split Dovetail, `.gridsnap.json` library backup, ES/EN UI** | STL only or Pro tier |
 | **MakerWorld 3D Kit** | Printable 2-color ArUco corners + Z-height gauge | Paper only (96% print scaling bugs) |
 
 ## Verified Optical Benchmark (`tests/test_precision.py`)

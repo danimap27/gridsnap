@@ -24,11 +24,12 @@ async function getManifold(): Promise<any> {
   return wasmPromise;
 }
 
-function rotatePoint(p: Point2D, deg: number): Point2D {
-  if (!deg) return p;
+function transformPoint(p: Point2D, deg: number, mirrorX?: boolean): Point2D {
+  const px = mirrorX ? -p.x : p.x;
+  if (!deg) return { x: px, y: p.y };
   const r = (deg * Math.PI) / 180;
   const c = Math.cos(r), s = Math.sin(r);
-  return { x: p.x * c - p.y * s, y: p.x * s + p.y * c };
+  return { x: px * c - p.y * s, y: px * s + p.y * c };
 }
 
 function ensureCCW(pts: [number, number][]): [number, number][] {
@@ -85,6 +86,26 @@ function buildStackingLip(Manifold: any, CrossSection: any, w: number, h: number
   return outer.subtract(cut);
 }
 
+/**
+ * Concave-safe 45° top entry chamfer cut for any arbitrary cavity polygon!
+ * Uses finely stepped 0.25 mm offset slices that match FDM 0.2 mm print layers cleanly.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function buildTopChamferCut(Manifold: any, cs2D: any, topZ: number, chamferMm: number, extraAbove = 1.5) {
+  if (chamferMm < 0.2) return null;
+  const steps = Math.max(3, Math.min(8, Math.round(chamferMm / 0.25)));
+  const dz = chamferMm / steps;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const slabs: any[] = [];
+  for (let i = 0; i < steps; i++) {
+    const off = ((i + 1) / steps) * chamferMm;
+    const z0 = topZ - chamferMm + i * dz;
+    const h = i === steps - 1 ? dz + extraAbove : dz + 0.05;
+    slabs.push(Manifold.extrude(cs2D.offset(off, 'Round', 2, 10), h).translate([0, 0, z0]));
+  }
+  return Manifold.union(slabs);
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractMeshData(man: any): MeshGeometryData {
   const mesh = man.getMesh();
@@ -107,7 +128,6 @@ function extractMeshData(man: any): MeshGeometryData {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function splitWithDovetailX(Manifold: any, CrossSection: any, solid: any, totalH: number, spanY: number) {
   const big = 600;
-  // Build interlocking dovetail teeth along X=0
   const teethPos: [number, number][][] = [];
   const count = Math.max(1, Math.min(3, Math.floor(spanY / 50)));
   for (let i = 0; i < count; i++) {
@@ -124,7 +144,6 @@ function splitWithDovetailX(Manifold: any, CrossSection: any, solid: any, totalH
   const leftMask2D = leftHalfBase.add(teethCS);
   const leftMask = Manifold.extrude(leftMask2D, totalH + 20).translate([0, 0, -5]);
 
-  // Right mask gets 0.25 mm clearance gap on dovetail
   const rightCut2D = leftHalfBase.add(teethCS.offset(0.25, 'Miter', 2, 8));
   const rightCut = Manifold.extrude(rightCut2D, totalH + 20).translate([0, 0, -5]);
 
@@ -140,9 +159,9 @@ function splitWithDovetailX(Manifold: any, CrossSection: any, solid: any, totalH
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function buildTextCrossSection(CrossSection: any, text: string, heightMm: number, maxWidthMm: number): { cs: any; widthMm: number; heightMm: number } | null {
   const clean = text.trim();
-  if (!clean) return null;
+  if (!clean || maxWidthMm < 4) return null;
 
-  const pxPerMm = 7; // crisp ~0.14 mm resolution (< half a 0.4 mm nozzle!)
+  const pxPerMm = 7;
   const fontPx = Math.max(24, Math.round(heightMm * pxPerMm * 1.15));
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
@@ -179,7 +198,6 @@ function buildTextCrossSection(CrossSection: any, text: string, heightMm: number
 
   const cropW = maxX - minX + 1;
   const cropH = maxY - minY + 1;
-  // Scale to exact target heightMm, shrinking proportionally if longer than maxWidthMm
   let mmPerPx = heightMm / cropH;
   if (cropW * mmPerPx > maxWidthMm) {
     mmPerPx = maxWidthMm / cropW;
@@ -187,12 +205,10 @@ function buildTextCrossSection(CrossSection: any, text: string, heightMm: number
   const actualW = cropW * mmPerPx;
   const actualH = cropH * mmPerPx;
 
-  // Build run-length rectangles per row with tiny overlap so adjacent rows fuse seamlessly
   const rects: [number, number][][] = [];
   const eps = mmPerPx * 0.08;
   for (let y = minY; y <= maxY; y++) {
     let runStart = -1;
-    // Flip Y so canvas top maps to +Y in CAD coordinates
     const yTop = actualH / 2 - (y - minY) * mmPerPx + eps;
     const yBot = actualH / 2 - (y - minY + 1) * mmPerPx - eps;
     for (let x = minX; x <= maxX + 1; x++) {
@@ -225,42 +241,69 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
   const wasm = await getManifold();
   const { Manifold, CrossSection } = wasm;
 
-  // Assemble combined 2D cavity CrossSection from all placed tools + clearance + finger notches
+  // Build individual tool CrossSections (so each tool can have its OWN depth & inside-cavity label!)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const cavityParts: any[] = [];
+  interface ToolEntry { cs: any; bodyOnlyCs: any; depthMm: number; label: string; }
+  const toolEntries: ToolEntry[] = [];
+
   for (const t of tools) {
     const pts: [number, number][] = ensureCCW(
       t.polygonMm.map((p) => {
-        const rp = rotatePoint(p, t.rotationDeg);
+        const rp = transformPoint(p, t.rotationDeg, t.mirrorX);
         return [rp.x + t.offsetX, rp.y + t.offsetY];
       })
     );
-    let cs = new CrossSection([pts], 'Positive');
+    let bodyCs = new CrossSection([pts], 'Positive');
     if (cfg.clearanceMm !== 0) {
-      cs = cs.offset(cfg.clearanceMm, 'Round', 2, 14);
+      bodyCs = bodyCs.offset(cfg.clearanceMm, 'Round', 2, 14);
     }
-    cavityParts.push(cs);
-
+    let fullCs = bodyCs;
     if (cfg.fingerNotches) {
       for (const n of t.fingerNotches) {
-        const rn = rotatePoint({ x: n.x, y: n.y }, t.rotationDeg);
-        cavityParts.push(CrossSection.circle(n.radius, 20).translate([rn.x + t.offsetX, rn.y + t.offsetY]));
+        const rn = transformPoint({ x: n.x, y: n.y }, t.rotationDeg, t.mirrorX);
+        fullCs = fullCs.add(CrossSection.circle(n.radius, 20).translate([rn.x + t.offsetX, rn.y + t.offsetY]));
       }
     }
+    const depthMm = Math.max(3, t.customDepthMm ?? cfg.cavityDepthMm);
+    toolEntries.push({
+      cs: fullCs,
+      bodyOnlyCs: bodyCs,
+      depthMm,
+      label: (t.toolLabel || '').trim(),
+    });
   }
 
-  let cavity2D = cavityParts[0];
-  for (let i = 1; i < cavityParts.length; i++) cavity2D = cavity2D.add(cavityParts[i]);
+  let unionCavity2D = toolEntries[0].cs;
+  for (let i = 1; i < toolEntries.length; i++) unionCavity2D = unionCavity2D.add(toolEntries[i].cs);
 
-  const cb = cavity2D.bounds(); // { min: [x,y], max: [x,y] }
+  const cb = unionCavity2D.bounds();
   const cavW = cb.max[0] - cb.min[0];
   const cavH = cb.max[1] - cb.min[1];
   const cavCx = (cb.min[0] + cb.max[0]) / 2;
   const cavCy = (cb.min[1] + cb.max[1]) / 2;
-  const hasLabel = cfg.mode !== 'fit_test_ring' && cfg.labelText.trim().length > 0;
-  const labelBandMm = hasLabel ? cfg.labelSizeMm + 4.5 : 0;
-  // Center cavity in X, and shift slightly +Y (back) when a front label band is active so label never overlaps tool!
-  cavity2D = cavity2D.translate([-cavCx, -cavCy + labelBandMm / 2]);
+
+  const hasRimLabel =
+    cfg.mode !== 'fit_test_ring' &&
+    cfg.labelText.trim().length > 0 &&
+    (cfg.labelPosition === 'front_rim' || cfg.labelPosition === 'back_rim');
+  const labelBandMm = hasRimLabel ? cfg.labelSizeMm + 4.5 : 0;
+  const shiftY =
+    hasRimLabel && cfg.labelPosition === 'front_rim'
+      ? labelBandMm / 2
+      : hasRimLabel && cfg.labelPosition === 'back_rim'
+      ? -labelBandMm / 2
+      : 0;
+
+  // Shift every tool cavity consistently
+  const dxShift = -cavCx;
+  const dyShift = -cavCy + shiftY;
+  unionCavity2D = unionCavity2D.translate([dxShift, dyShift]);
+  for (const te of toolEntries) {
+    te.cs = te.cs.translate([dxShift, dyShift]);
+    te.bodyOnlyCs = te.bodyOnlyCs.translate([dxShift, dyShift]);
+  }
+
+  const maxDepthMm = Math.max(...toolEntries.map((te) => te.depthMm));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let mainSolids: any[] = [];
@@ -269,110 +312,167 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let labelSolids: any[] = [];
   let gridUnits: [number, number, number] | undefined;
+  let bonusPocketActive = false;
 
   if (cfg.mode === 'fit_test_ring') {
-    const outer = cavity2D.offset(4.5, 'Round', 2, 16);
-    const ring = Manifold.extrude(outer.subtract(cavity2D), 2.6);
+    const outer = unionCavity2D.offset(4.5, 'Round', 2, 16);
+    const ring = Manifold.extrude(outer.subtract(unionCavity2D), 2.6);
     mainSolids = [ring];
-  } else if (cfg.mode === 'flat_tray') {
-    const outerW = cavW + 2 * cfg.trayMarginMm;
-    const outerH = cavH + labelBandMm + 2 * cfg.trayMarginMm;
-    const totalZ = Math.max(cfg.trayHeightMm, cfg.cavityDepthMm + cfg.floorMinMm);
-    const body = Manifold.extrude(roundedRectCS(CrossSection, outerW, outerH, 4.0, 20), totalZ);
-    const cavZ0 = totalZ - cfg.cavityDepthMm;
-    let solid = body.subtract(Manifold.extrude(cavity2D, cfg.cavityDepthMm + 1.5).translate([0, 0, cavZ0]));
+  } else {
+    const isGf = cfg.mode === 'gridfinity';
+    let outerW = 0;
+    let outerH = 0;
+    let bodyTopZ = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let solid: any;
 
-    const willSplit = cfg.autoSplit && outerW > cfg.printerBedMm - 4;
-    if (cfg.shadowboardInlay && !willSplit) {
-      const inZ = cavZ0 - cfg.inlayThicknessMm;
-      solid = solid.subtract(Manifold.extrude(cavity2D, cfg.inlayThicknessMm + 0.1).translate([0, 0, inZ]));
-      inlaySolids.push(
-        Manifold.extrude(cavity2D.offset(-0.08, 'Round', 2, 10), cfg.inlayThicknessMm).translate([0, 0, inZ])
-      );
+    if (!isGf) {
+      outerW = cavW + 2 * cfg.trayMarginMm;
+      outerH = cavH + labelBandMm + 2 * cfg.trayMarginMm;
+      bodyTopZ = Math.max(cfg.trayHeightMm, maxDepthMm + cfg.floorMinMm + (cfg.shadowboardInlay ? cfg.inlayThicknessMm : 0));
+      solid = Manifold.extrude(roundedRectCS(CrossSection, outerW, outerH, 4.0, 20), bodyTopZ);
+    } else {
+      const wallMin = 3.6;
+      const reqH = cavH + labelBandMm;
+      const gx = cfg.autoGrid ? Math.max(1, Math.ceil((cavW + 2 * wallMin + 2 * GF_TOL) / GF_PITCH)) : Math.max(1, cfg.gridX);
+      const gy = cfg.autoGrid ? Math.max(1, Math.ceil((reqH + 2 * wallMin + 2 * GF_TOL) / GF_PITCH)) : Math.max(1, cfg.gridY);
+
+      outerW = gx * GF_PITCH - 2 * GF_TOL;
+      outerH = gy * GF_PITCH - 2 * GF_TOL;
+      const minBodyZ = GF_BASE_H + cfg.floorMinMm + maxDepthMm + (cfg.shadowboardInlay ? cfg.inlayThicknessMm : 0);
+      const hu = Math.max(cfg.heightUnits, Math.ceil(minBodyZ / GF_UNIT_H));
+      bodyTopZ = hu * GF_UNIT_H;
+      gridUnits = [gx, gy, hu];
+
+      const singleFoot = buildGridfinityFoot(Manifold, CrossSection, cfg.magnets, cfg.screws);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const feetList: any[] = [];
+      for (let ix = 0; ix < gx; ix++) {
+        for (let iy = 0; iy < gy; iy++) {
+          feetList.push(singleFoot.translate([(ix - (gx - 1) / 2) * GF_PITCH, (iy - (gy - 1) / 2) * GF_PITCH, 0]));
+        }
+      }
+      const upper = Manifold.extrude(roundedRectCS(CrossSection, outerW, outerH, GF_OUTER_R, 20), bodyTopZ - GF_BASE_H + 0.05).translate([0, 0, GF_BASE_H - 0.05]);
+      solid = Manifold.union([...feetList, upper]);
+      if (cfg.stackingLip) {
+        solid = solid.add(buildStackingLip(Manifold, CrossSection, outerW, outerH, bodyTopZ));
+      }
     }
 
-    if (hasLabel) {
-      const txt = buildTextCrossSection(CrossSection, cfg.labelText, cfg.labelSizeMm, outerW - 14);
-      if (txt) {
-        const labelY = -outerH / 2 + cfg.trayMarginMm + labelBandMm / 2 - 1.2;
-        const tCS = txt.cs.translate([0, labelY]);
-        const tH = 0.6;
-        const multiLabel = cfg.labelMulticolor && !willSplit;
-        if (multiLabel && cfg.labelStyle === 'raised') {
-          labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, totalZ]));
-        } else if (multiLabel) {
-          // Flush 2nd/3rd-color inlay embedded in top front rim!
-          solid = solid.subtract(Manifold.extrude(tCS, tH + 0.1).translate([0, 0, totalZ - tH]));
-          labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, totalZ - tH]));
-        } else if (cfg.labelStyle === 'raised') {
-          solid = solid.add(Manifold.extrude(tCS, tH).translate([0, 0, totalZ - 0.05]));
-        } else {
-          solid = solid.subtract(Manifold.extrude(tCS, tH + 0.1).translate([0, 0, totalZ - tH]));
+    const willSplit = cfg.autoSplit && outerW > cfg.printerBedMm - 4;
+    const extraAbove = isGf && cfg.stackingLip ? 6.0 : 1.5;
+
+    // Cut each tool cavity at its individual depth + top entry chamfer + optional shadowboard floor + inside-cavity label!
+    for (let idx = 0; idx < toolEntries.length; idx++) {
+      const te = toolEntries[idx];
+      const cavZ0 = bodyTopZ - te.depthMm;
+      solid = solid.subtract(Manifold.extrude(te.cs, te.depthMm + extraAbove).translate([0, 0, cavZ0]));
+
+      if (cfg.chamferMm > 0.15) {
+        const chCut = buildTopChamferCut(Manifold, te.cs, bodyTopZ, Math.min(cfg.chamferMm, te.depthMm * 0.45), extraAbove);
+        if (chCut) solid = solid.subtract(chCut);
+      }
+
+      // Check if this cavity gets an inside-cavity label (per-tool label, or main label when labelPosition === 'inside_cavity')
+      const insideTxtStr =
+        te.label ||
+        (cfg.labelPosition === 'inside_cavity' && idx === 0 && cfg.labelText.trim() ? cfg.labelText.trim() : '');
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let floorInlayMan: any = null;
+      const inZ = cavZ0 - cfg.inlayThicknessMm;
+      if (cfg.shadowboardInlay && !willSplit) {
+        solid = solid.subtract(Manifold.extrude(te.cs, cfg.inlayThicknessMm + 0.1).translate([0, 0, inZ]));
+        floorInlayMan = Manifold.extrude(te.cs.offset(-0.08, 'Round', 2, 10), cfg.inlayThicknessMm).translate([0, 0, inZ]);
+      }
+
+      if (insideTxtStr) {
+        const tb = te.bodyOnlyCs.bounds();
+        const tw = tb.max[0] - tb.min[0];
+        const th = tb.max[1] - tb.min[1];
+        const tcx = (tb.min[0] + tb.max[0]) / 2;
+        const tcy = (tb.min[1] + tb.max[1]) / 2;
+        const isTall = th > tw * 1.25;
+        const availW = Math.max(8, (isTall ? th : tw) - 6);
+        const targetH = Math.min(cfg.labelSizeMm, Math.max(4.0, (isTall ? tw : th) * 0.48));
+        const txt = buildTextCrossSection(CrossSection, insideTxtStr, targetH, availW);
+        if (txt) {
+          let tCS = isTall ? txt.cs.rotate(90) : txt.cs;
+          tCS = tCS.translate([tcx, tcy]).intersect(te.bodyOnlyCs.offset(-1.0, 'Round', 2, 8));
+          if (tCS.area() > 1.0) {
+            const tH = 0.6;
+            const multiLbl = cfg.labelMulticolor && !willSplit;
+            if (floorInlayMan) {
+              // Embed crisp flush label directly inside the contrast floor!
+              floorInlayMan = floorInlayMan.subtract(Manifold.extrude(tCS, cfg.inlayThicknessMm + 0.15).translate([0, 0, inZ - 0.05]));
+              if (multiLbl) {
+                labelSolids.push(Manifold.extrude(tCS, cfg.inlayThicknessMm).translate([0, 0, inZ]));
+              } else {
+                // Single-color contrast cutout shows bin body color through the floor!
+                solid = solid.add(Manifold.extrude(tCS, cfg.inlayThicknessMm).translate([0, 0, inZ]));
+              }
+            } else if (multiLbl) {
+              if (cfg.labelStyle === 'raised') {
+                labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, cavZ0]));
+              } else {
+                solid = solid.subtract(Manifold.extrude(tCS, tH + 0.1).translate([0, 0, cavZ0 - tH]));
+                labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, cavZ0 - tH]));
+              }
+            } else {
+              solid = solid.subtract(Manifold.extrude(tCS, tH + 0.1).translate([0, 0, cavZ0 - tH]));
+            }
+          }
+        }
+      }
+
+      if (floorInlayMan) inlaySolids.push(floorInlayMan);
+    }
+
+    // Bonus spare-parts pocket: automatically hollows unused deck space into a handy compartment (saves 20-35% PLA!)
+    if (cfg.bonusPocket) {
+      const lipSafe = isGf ? (cfg.stackingLip ? 4.8 : 3.0) : Math.max(3.5, cfg.trayMarginMm * 0.7);
+      const innerW = outerW - 2 * lipSafe;
+      const innerH = outerH - 2 * lipSafe;
+      if (innerW > 18 && innerH > 18) {
+        let free2D = roundedRectCS(CrossSection, innerW, innerH, 2.5, 14);
+        free2D = free2D.subtract(unionCavity2D.offset(4.6, 'Round', 2, 10));
+        if (hasRimLabel) {
+          const bandH = labelBandMm + 3.0;
+          const bandY = cfg.labelPosition === 'front_rim' ? -outerH / 2 + lipSafe + bandH / 2 : outerH / 2 - lipSafe - bandH / 2;
+          free2D = free2D.subtract(CrossSection.square([outerW, bandH], true).translate([0, bandY]));
+        }
+        // Morphological opening removes narrow useless slivers (< 13 mm) and rounds corners to R5
+        const opened = free2D.offset(-6.5, 'Round', 2, 10).offset(5.0, 'Round', 2, 12);
+        if (opened.area() > 220) {
+          const pocketDepth = Math.min(maxDepthMm, bodyTopZ - (isGf ? GF_BASE_H : 0) - cfg.floorMinMm);
+          if (pocketDepth >= 6) {
+            const pZ0 = bodyTopZ - pocketDepth;
+            solid = solid.subtract(Manifold.extrude(opened, pocketDepth + extraAbove).translate([0, 0, pZ0]));
+            if (cfg.chamferMm > 0.15) {
+              const pch = buildTopChamferCut(Manifold, opened, bodyTopZ, Math.min(cfg.chamferMm, 1.4), extraAbove);
+              if (pch) solid = solid.subtract(pch);
+            }
+            bonusPocketActive = true;
+          }
         }
       }
     }
 
-    if (willSplit) {
-      mainSolids = splitWithDovetailX(Manifold, CrossSection, solid, totalZ, outerH);
-      inlaySolids = [];
-      labelSolids = [];
-    } else {
-      mainSolids = [solid];
-    }
-  } else {
-    // Official Gridfinity mode
-    const wallMin = 3.6;
-    const reqH = cavH + labelBandMm;
-    const gx = cfg.autoGrid ? Math.max(1, Math.ceil((cavW + 2 * wallMin + 2 * GF_TOL) / GF_PITCH)) : Math.max(1, cfg.gridX);
-    const gy = cfg.autoGrid ? Math.max(1, Math.ceil((reqH + 2 * wallMin + 2 * GF_TOL) / GF_PITCH)) : Math.max(1, cfg.gridY);
-
-    const outerW = gx * GF_PITCH - 2 * GF_TOL;
-    const outerH = gy * GF_PITCH - 2 * GF_TOL;
-    const minBodyZ = GF_BASE_H + cfg.floorMinMm + cfg.cavityDepthMm + (cfg.shadowboardInlay ? cfg.inlayThicknessMm : 0);
-    const hu = Math.max(cfg.heightUnits, Math.ceil(minBodyZ / GF_UNIT_H));
-    const bodyTopZ = hu * GF_UNIT_H;
-    gridUnits = [gx, gy, hu];
-
-    const singleFoot = buildGridfinityFoot(Manifold, CrossSection, cfg.magnets, cfg.screws);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const feetList: any[] = [];
-    for (let ix = 0; ix < gx; ix++) {
-      for (let iy = 0; iy < gy; iy++) {
-        feetList.push(singleFoot.translate([(ix - (gx - 1) / 2) * GF_PITCH, (iy - (gy - 1) / 2) * GF_PITCH, 0]));
-      }
-    }
-    const upper = Manifold.extrude(roundedRectCS(CrossSection, outerW, outerH, GF_OUTER_R, 20), bodyTopZ - GF_BASE_H + 0.05).translate([0, 0, GF_BASE_H - 0.05]);
-    let solid = Manifold.union([...feetList, upper]);
-    if (cfg.stackingLip) {
-      solid = solid.add(buildStackingLip(Manifold, CrossSection, outerW, outerH, bodyTopZ));
-    }
-
-    const cavZ0 = bodyTopZ - cfg.cavityDepthMm;
-    const cavH3D = cfg.cavityDepthMm + (cfg.stackingLip ? 6.0 : 1.5);
-    solid = solid.subtract(Manifold.extrude(cavity2D, cavH3D).translate([0, 0, cavZ0]));
-
-    const willSplit = cfg.autoSplit && outerW > cfg.printerBedMm - 4;
-    if (cfg.shadowboardInlay && !willSplit) {
-      const inZ = cavZ0 - cfg.inlayThicknessMm;
-      solid = solid.subtract(Manifold.extrude(cavity2D, cfg.inlayThicknessMm + 0.1).translate([0, 0, inZ]));
-      inlaySolids.push(
-        Manifold.extrude(cavity2D.offset(-0.08, 'Round', 2, 10), cfg.inlayThicknessMm).translate([0, 0, inZ])
-      );
-    }
-
-    if (hasLabel) {
-      const lipMargin = cfg.stackingLip ? 4.2 : 2.5;
+    // Rim label (front_rim or back_rim)
+    if (hasRimLabel) {
+      const lipMargin = isGf ? (cfg.stackingLip ? 4.2 : 2.5) : cfg.trayMarginMm * 0.75;
       const txt = buildTextCrossSection(CrossSection, cfg.labelText, cfg.labelSizeMm, outerW - 2 * lipMargin - 6);
       if (txt) {
-        // Place cleanly on front top deck, well inside the stacking lip and well clear of the shifted cavity!
-        const labelY = -outerH / 2 + lipMargin + txt.heightMm / 2 + 1.4;
+        const labelY =
+          cfg.labelPosition === 'front_rim'
+            ? -outerH / 2 + lipMargin + txt.heightMm / 2 + 1.4
+            : outerH / 2 - lipMargin - txt.heightMm / 2 - 1.4;
         const tCS = txt.cs.translate([0, labelY]);
         const tH = 0.6;
         const multiLabel = cfg.labelMulticolor && !willSplit;
         if (multiLabel && cfg.labelStyle === 'raised') {
           labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, bodyTopZ]));
         } else if (multiLabel) {
-          // Flush 2nd/3rd-color inlay embedded in top front deck (3 crisp layers!)
           solid = solid.subtract(Manifold.extrude(tCS, tH + 0.1).translate([0, 0, bodyTopZ - tH]));
           labelSolids.push(Manifold.extrude(tCS, tH).translate([0, 0, bodyTopZ - tH]));
         } else if (cfg.labelStyle === 'raised') {
@@ -392,7 +492,6 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
     }
   }
 
-  // Extract geometry buffers & stats
   let totalVolMm3 = 0;
   let totalTris = 0;
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -426,10 +525,14 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
   const extY = maxY - minY;
   const extZ = maxZ - minZ;
   const volCm3 = totalVolMm3 / 1000;
-  // Realistic 15% gyroid + 2-3 walls effective density factor (~0.30 for bins, ~0.65 for thin ring)
   const fillFactor = cfg.mode === 'fit_test_ring' ? 0.65 : 0.3;
   const estGrams = Math.max(0.8, volCm3 * 1.24 * fillFactor);
-  const estMinutes = Math.max(3, Math.round(estGrams * 1.55));
+  let filamentSwaps = 0;
+  if (inlayParts.length > 0) filamentSwaps += 2;
+  if (labelParts.length > 0) filamentSwaps += cfg.labelStyle === 'raised' && cfg.labelPosition !== 'inside_cavity' ? 1 : 3;
+  const estMinutes = Math.max(3, Math.round(estGrams * 1.55 + filamentSwaps * 1.4));
+  // Realistic PLA ~18 EUR/kg + ~0.04 EUR/h power
+  const estCostEur = Number((estGrams * 0.018 + (estMinutes / 60) * 0.04).toFixed(2));
   const fitsBed = (mainParts.length > 1 ? extX / 2 + 8 : extX) <= cfg.printerBedMm - 4 && extY <= cfg.printerBedMm - 4;
 
   return {
@@ -443,11 +546,91 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
       volumeCm3: Number(volCm3.toFixed(1)),
       estGramsPla: Number(estGrams.toFixed(1)),
       estMinutes,
+      estCostEur,
+      filamentSwaps,
       fitsBed,
       splitPartsCount: mainParts.length,
       triangleCount: Math.round(totalTris),
+      bonusPocketActive,
     },
   };
+}
+
+/**
+ * Build matching official Gridfinity Skeletal Baseplate STL (`gx × gy`, 42 mm pitch, optional Ø6.2×2.2 magnets)!
+ */
+export async function buildGridfinityBaseplateBlob(gx: number, gy: number, withMagnets = true): Promise<Blob> {
+  const wasm = await getManifold();
+  const { Manifold, CrossSection } = wasm;
+
+  const hTotal = withMagnets ? 6.8 : 4.65;
+  const baseZ = withMagnets ? 2.15 : 0;
+
+  const cellOuter = Manifold.extrude(CrossSection.square([GF_PITCH + 0.04, GF_PITCH + 0.04], true), hTotal);
+  const cBot = roundedRectCS(CrossSection, 35.7, 35.7, 0.8, 12);
+  const cMid = roundedRectCS(CrossSection, 37.3, 37.3, 1.6, 12);
+  const cTop = roundedRectCS(CrossSection, 41.9, 41.9, 3.85, 16);
+
+  const cutThrough = Manifold.extrude(cBot, hTotal + 1.0).translate([0, 0, -0.5]);
+  const s0 = Manifold.extrude(cBot, 0.01).translate([0, 0, baseZ]);
+  const s1 = Manifold.extrude(cMid, 0.01).translate([0, 0, baseZ + 0.7]);
+  const s2 = Manifold.extrude(cMid, 1.8).translate([0, 0, baseZ + 0.7]);
+  const s3 = Manifold.extrude(cMid, 0.01).translate([0, 0, baseZ + 2.5]);
+  const s4 = Manifold.extrude(cTop, 0.2).translate([0, 0, baseZ + 4.65]);
+  let cut = Manifold.union([cutThrough, Manifold.hull([s0, s1]), s2, Manifold.hull([s3, s4])]);
+
+  if (withMagnets) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const mags: any[] = [];
+    for (const sx of [-13, 13]) {
+      for (const sy of [-13, 13]) {
+        mags.push(Manifold.cylinder(2.2, 3.1, 3.1, 18).translate([sx, sy, baseZ - 2.0]));
+      }
+    }
+    cut = cut.add(Manifold.union(mags));
+  }
+
+  const singleCell = cellOuter.subtract(cut);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const cells: any[] = [];
+  for (let ix = 0; ix < gx; ix++) {
+    for (let iy = 0; iy < gy; iy++) {
+      cells.push(singleCell.translate([(ix - (gx - 1) / 2) * GF_PITCH, (iy - (gy - 1) / 2) * GF_PITCH, 0]));
+    }
+  }
+  const plate = Manifold.union(cells);
+  return buildBinaryStlBlob([extractMeshData(plate)]);
+}
+
+/**
+ * Build custom-fit drawer edge spacers STL so Gridfinity grids never slide inside IKEA Alex / Malm / custom drawers!
+ */
+export async function buildDrawerSpacersBlob(drawerW: number, drawerD: number): Promise<Blob> {
+  const wasm = await getManifold();
+  const { Manifold, CrossSection } = wasm;
+
+  const gx = Math.max(1, Math.floor(drawerW / GF_PITCH));
+  const gy = Math.max(1, Math.floor(drawerD / GF_PITCH));
+  const gapX = Math.max(0, drawerW - gx * GF_PITCH - 0.6);
+  const gapY = Math.max(0, drawerD - gy * GF_PITCH - 0.6);
+  const h = 4.65;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const parts: any[] = [];
+  if (gapX >= 2.0) {
+    const stripLen = Math.min(200, gy * GF_PITCH - 2);
+    const strip = Manifold.extrude(roundedRectCS(CrossSection, gapX, stripLen, Math.min(1.5, gapX * 0.35), 10), h);
+    parts.push(strip.translate([-gapX / 2 - 4, 0, 0]));
+  }
+  if (gapY >= 2.0) {
+    const stripLen = Math.min(200, gx * GF_PITCH - 2);
+    const strip = Manifold.extrude(roundedRectCS(CrossSection, stripLen, gapY, Math.min(1.5, gapY * 0.35), 10), h);
+    parts.push(strip.translate([gapX + stripLen / 2 + 8, 0, 0]));
+  }
+  if (parts.length === 0) {
+    throw new Error('Tu cajón es múltiplo exacto de 42 mm: no necesitas separadores.');
+  }
+  return buildBinaryStlBlob(parts.map(extractMeshData));
 }
 
 /** Export binary STL buffer from one or more MeshGeometryData parts. */
@@ -485,7 +668,7 @@ export function buildBinaryStlBlob(parts: MeshGeometryData[]): Blob {
 
 /**
  * Export OrcaSlicer / Bambu Studio compatible Multi-Color 3MF archive directly in the browser!
- * Packages body + contrast floor + text label as <components> inside ONE assembly <object>
+ * Packages body + contrast floor + text labels as <components> inside ONE assembly <object>
  * so slicers preserve exact Z-heights (never dropping elevated inlays/letters to Z=0).
  */
 export function buildMulticolor3mfBlob(
@@ -523,7 +706,6 @@ ${tLines.join('\n')}
 
   const hasSubParts = cad.inlayParts.length > 0 || cad.labelParts.length > 0;
   if (cad.mainParts.length === 1 && hasSubParts) {
-    // Single rigid multi-part assembly so Z coordinates stay locked in OrcaSlicer & Bambu Studio
     const compEntries: { id: number; name: string; extruder: number }[] = [];
     const bodyId = pushMeshObject(cad.mainParts[0], `${title}_Cuerpo`);
     compEntries.push({ id: bodyId, name: `${title}_Cuerpo`, extruder: 1 });
@@ -564,7 +746,6 @@ ${compLines}
 ${partLines}
   </object>`);
   } else {
-    // Single-color or dovetail-split plate items
     cad.mainParts.forEach((m, i) => {
       const shiftX = cad.mainParts.length > 1 ? (i === 0 ? -10 : 10) : 0;
       const name = cad.mainParts.length > 1 ? `${title}_Parte_${i + 1}` : `${title}_Cuerpo`;
@@ -579,7 +760,7 @@ ${partLines}
 
   const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
- <metadata name="Application">GridSnap-1.0</metadata>
+ <metadata name="Application">GridSnap-2.0</metadata>
  <metadata name="Title">${title}</metadata>
  <resources>
 ${objectsXml.join('\n')}
@@ -619,7 +800,7 @@ export function buildSvg1to1Blob(tools: ToolTrace[], marginMm = 12): Blob {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   const polys = tools.map((t) =>
     t.polygonMm.map((p) => {
-      const rp = rotatePoint(p, t.rotationDeg);
+      const rp = transformPoint(p, t.rotationDeg, t.mirrorX);
       const x = rp.x + t.offsetX;
       const y = -(rp.y + t.offsetY);
       if (x < minX) minX = x; if (x > maxX) maxX = x;

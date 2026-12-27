@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ToolTrace } from '../lib/types';
+import { Lang, ToolTrace } from '../lib/types';
 import { RectifiedWorkspace } from '../lib/vision';
+import { STRINGS } from '../lib/i18n';
 
 interface Props {
   workspace: RectifiedWorkspace | null;
@@ -9,6 +10,7 @@ interface Props {
   brushRadiusMm: number;
   showFingerNotches: boolean;
   paperScale?: number;
+  lang?: Lang;
   onMaskStrokeEnd: () => void;
 }
 
@@ -19,8 +21,10 @@ export function ContourEditor2D({
   brushRadiusMm,
   showFingerNotches,
   paperScale = 1.0,
+  lang = 'es',
   onMaskStrokeEnd,
 }: Props) {
+  const t = STRINGS[lang];
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [drawing, setDrawing] = useState(false);
 
@@ -155,10 +159,8 @@ export function ContourEditor2D({
   if (!workspace) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center rounded-xl border border-dashed border-stone-700 bg-stone-900/50 p-6 text-center text-stone-400">
-        <p className="text-sm font-medium text-stone-200">Sin foto calibrada todavía</p>
-        <p className="mt-1 max-w-xs text-xs text-stone-400">
-          Sube una foto sobre la plantilla ArUco A4 (o pulsa «Probar Demo 3D») para ver la rectificación y la corrección de paralaje en vivo.
-        </p>
+        <p className="text-sm font-medium text-stone-200">{t.noPhotoTitle}</p>
+        <p className="mt-1 max-w-xs text-xs text-stone-400">{t.noPhotoDesc}</p>
       </div>
     );
   }

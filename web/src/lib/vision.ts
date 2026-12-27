@@ -1,4 +1,4 @@
-import { CameraPose, FingerNotch, PaperType, Point2D, SHEETS, ToolTrace } from './types';
+import { BgMode, CameraPose, ContourSnapMode, FingerNotch, PaperType, Point2D, SHEETS, ToolTrace } from './types';
 import {
   applyHomography,
   computeHomography,
@@ -153,8 +153,193 @@ export function computeAutoFingerNotches(polyCenteredMm: Point2D[], radiusMm = 1
   ];
 }
 
+/** Chaikin corner-cutting curve smoothing or PCA primitive fitting (rounded rect, circle, capsule). */
+export function refineContourPolygon(basePoly: Point2D[], mode: ContourSnapMode = 'free'): Point2D[] {
+  if (basePoly.length < 3 || mode === 'free') return basePoly.map((p) => ({ ...p }));
+
+  if (mode === 'smooth') {
+    let pts = basePoly.map((p) => ({ ...p }));
+    for (let iter = 0; iter < 2; iter++) {
+      const next: Point2D[] = [];
+      const n = pts.length;
+      for (let i = 0; i < n; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        next.push({ x: 0.75 * a.x + 0.25 * b.x, y: 0.75 * a.y + 0.25 * b.y });
+        next.push({ x: 0.25 * a.x + 0.75 * b.x, y: 0.25 * a.y + 0.75 * b.y });
+      }
+      pts = next;
+    }
+    return pts;
+  }
+
+  // Compute PCA principal axes & oriented bounding box around centroid
+  let cx = 0, cy = 0;
+  for (const p of basePoly) { cx += p.x; cy += p.y; }
+  cx /= basePoly.length;
+  cy /= basePoly.length;
+
+  let cxx = 0, cxy = 0, cyy = 0;
+  for (const p of basePoly) {
+    const dx = p.x - cx, dy = p.y - cy;
+    cxx += dx * dx; cxy += dx * dy; cyy += dy * dy;
+  }
+  const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+  const ux = Math.cos(theta), uy = Math.sin(theta);
+  const vx = -uy, vy = ux;
+
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (const p of basePoly) {
+    const dx = p.x - cx, dy = p.y - cy;
+    const pu = dx * ux + dy * uy;
+    const pv = dx * vx + dy * vy;
+    if (pu < minU) minU = pu;
+    if (pu > maxU) maxU = pu;
+    if (pv < minV) minV = pv;
+    if (pv > maxV) maxV = pv;
+  }
+  const w = Math.max(2, maxU - minU);
+  const h = Math.max(2, maxV - minV);
+  const midU = (minU + maxU) / 2;
+  const midV = (minV + maxV) / 2;
+  const ocx = cx + midU * ux + midV * vx;
+  const ocy = cy + midU * uy + midV * vy;
+
+  if (mode === 'circle') {
+    const r = Math.max(w, h) / 2;
+    const out: Point2D[] = [];
+    const segs = 32;
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      out.push({ x: ocx + Math.cos(a) * r, y: ocy + Math.sin(a) * r });
+    }
+    return out;
+  }
+
+  // Rounded rectangle or capsule in oriented frame
+  const r = mode === 'capsule' ? Math.min(w, h) / 2 - 0.05 : Math.min(3.0, Math.min(w, h) * 0.16);
+  const hw = w / 2 - r;
+  const hh = h / 2 - r;
+  const local: Point2D[] = [];
+  const corners = [
+    [hw, hh, 0],
+    [-hw, hh, Math.PI / 2],
+    [-hw, -hh, Math.PI],
+    [hw, -hh, (3 * Math.PI) / 2],
+  ];
+  const segs = mode === 'capsule' ? 10 : 6;
+  for (const [lx, ly, a0] of corners) {
+    for (let i = 0; i <= segs; i++) {
+      const a = a0 + (i / segs) * (Math.PI / 2);
+      local.push({ x: lx + Math.cos(a) * r, y: ly + Math.sin(a) * r });
+    }
+  }
+  return local.map((lp) => ({
+    x: ocx + lp.x * ux + lp.y * vx,
+    y: ocy + lp.x * uy + lp.y * vy,
+  }));
+}
+
+/** Auto-pack multiple tools (or test 0°/45°/90° for a single tool) to minimize Gridfinity 42 mm cells. */
+export function autoPackTools(tools: ToolTrace[], gapMm = 7.5): ToolTrace[] {
+  if (tools.length === 0) return [];
+
+  const evalRotatedBounds = (poly: Point2D[], deg: number, mirrorX?: boolean) => {
+    const r = (deg * Math.PI) / 180;
+    const c = Math.cos(r), s = Math.sin(r);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      const px = mirrorX ? -p.x : p.x;
+      const rx = px * c - p.y * s;
+      const ry = px * s + p.y * c;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+    }
+    return { w: maxX - minX, h: maxY - minY };
+  };
+
+  if (tools.length === 1) {
+    const t = tools[0];
+    let bestDeg = 0;
+    let bestCells = Infinity;
+    for (const deg of [0, 90, 45, -45]) {
+      const b = evalRotatedBounds(t.polygonMm, deg, t.mirrorX);
+      const gx = Math.max(1, Math.ceil((b.w + 8) / 42));
+      const gy = Math.max(1, Math.ceil((b.h + 8) / 42));
+      const cells = gx * gy;
+      if (cells < bestCells) {
+        bestCells = cells;
+        bestDeg = deg;
+      }
+    }
+    return [{ ...t, offsetX: 0, offsetY: 0, rotationDeg: ((bestDeg % 360) + 360) % 360 }];
+  }
+
+  // Multi-tool shelf packing: orient each tool horizontally (w >= h), sort by height descending
+  const prepped = tools.map((t) => {
+    const b0 = evalRotatedBounds(t.polygonMm, 0, t.mirrorX);
+    const b90 = evalRotatedBounds(t.polygonMm, 90, t.mirrorX);
+    const use90 = b90.w >= b90.h && b0.h > b0.w;
+    const deg = use90 ? 90 : 0;
+    const b = use90 ? b90 : b0;
+    return { tool: t, deg, w: b.w, h: b.h };
+  });
+
+  prepped.sort((a, b) => b.h - a.h);
+  const totalArea = prepped.reduce((acc, p) => acc + (p.w + gapMm) * (p.h + gapMm), 0);
+  const maxW = Math.max(...prepped.map((p) => p.w));
+  // Aim for roughly square/compact Gridfinity target width
+  const targetRowW = Math.max(maxW, Math.ceil(Math.sqrt(totalArea * 1.25) / 42) * 42 - 10);
+
+  let curX = 0;
+  let curY = 0;
+  let rowH = 0;
+  const placed: { tool: ToolTrace; deg: number; cx: number; cy: number; w: number; h: number }[] = [];
+
+  for (const item of prepped) {
+    if (curX > 0 && curX + item.w > targetRowW) {
+      curX = 0;
+      curY += rowH + gapMm;
+      rowH = 0;
+    }
+    placed.push({
+      tool: item.tool,
+      deg: item.deg,
+      cx: curX + item.w / 2,
+      cy: curY + item.h / 2,
+      w: item.w,
+      h: item.h,
+    });
+    curX += item.w + gapMm;
+    rowH = Math.max(rowH, item.h);
+  }
+
+  // Center the packed bounding box (not just centroids!) around (0, 0)
+  const minEdgeX = Math.min(...placed.map((p) => p.cx - p.w / 2));
+  const maxEdgeX = Math.max(...placed.map((p) => p.cx + p.w / 2));
+  const minEdgeY = Math.min(...placed.map((p) => p.cy - p.h / 2));
+  const maxEdgeY = Math.max(...placed.map((p) => p.cy + p.h / 2));
+  const avgX = (minEdgeX + maxEdgeX) / 2;
+  const avgY = (minEdgeY + maxEdgeY) / 2;
+
+  return placed.map((p) => ({
+    ...p.tool,
+    rotationDeg: p.deg,
+    offsetX: Number((p.cx - avgX).toFixed(1)),
+    offsetY: Number((p.cy - avgY).toFixed(1)),
+  }));
+}
+
 export interface RectifiedWorkspace {
   pose: CameraPose;
+  /** Original uploaded photo canvas (kept for live manual 4-corner adjustment & bgMode switching) */
+  sourceCanvas: HTMLCanvasElement;
+  /** Manual corners if used, or null */
+  manualCornersPx?: Point2D[];
+  /** Detected background polarity */
+  resolvedBgMode: 'light' | 'dark';
   /** Full rectified sheet canvas at `pxPerMm` resolution */
   sheetCanvas: HTMLCanvasElement;
   /** Cropped clean interior workspace ImageData + offsets in sheet mm */
@@ -234,7 +419,11 @@ function rgbToLabApprox(r: number, g: number, b: number): [number, number, numbe
   return [L, A, B];
 }
 
-function buildScoreMap(roi: ImageData, pxPerMm: number): { scoreMap: Uint8Array; defaultThreshold: number } {
+function buildScoreMap(
+  roi: ImageData,
+  pxPerMm: number,
+  bgMode: BgMode = 'auto'
+): { scoreMap: Uint8Array; defaultThreshold: number; resolvedBgMode: 'light' | 'dark' } {
   const { width: W, height: H, data } = roi;
   const border = Math.max(6, Math.round(2.5 * pxPerMm));
   // Estimate background L/A/B from border pixels + linear illumination gradient on L
@@ -255,6 +444,7 @@ function buildScoreMap(roi: ImageData, pxPerMm: number): { scoreMap: Uint8Array;
   const bgB = sumB / Math.max(1, n);
   // Fit plane L = a*x + b*y + c via 3x3 normal equations
   const meanL = sumL / Math.max(1, n);
+  const resolvedBgMode: 'light' | 'dark' = bgMode === 'auto' ? (meanL < 125 ? 'dark' : 'light') : bgMode;
   const mx = sumX / Math.max(1, n);
   const my = sumY / Math.max(1, n);
   const vx = sumXX / Math.max(1, n) - mx * mx;
@@ -269,10 +459,10 @@ function buildScoreMap(roi: ImageData, pxPerMm: number): { scoreMap: Uint8Array;
       const idx = (y * W + x) * 4;
       const [L, A, B] = rgbToLabApprox(data[idx], data[idx + 1], data[idx + 2]);
       const expectedL = meanL + slopeX * (x - mx) + slopeY * (y - my);
-      const dL = Math.max(0, expectedL - L);
+      // Light background (paper): tools are darker than paper; Dark mat: shiny/white tools are brighter or higher contrast!
+      const dL = resolvedBgMode === 'dark' ? Math.max(0, L - expectedL) : Math.max(0, expectedL - L);
       const dAB = Math.hypot(A - bgA, B - bgB);
-      // Weight chroma heavily so gray cast shadows stay low while colored/dark tools spike!
-      const s = Math.min(255, Math.round(Math.max(dL * 0.9 + dAB * 2.1, dAB * 2.8) * 1.6));
+      const s = Math.min(255, Math.round(Math.max(dL * 0.95 + dAB * 2.1, dAB * 2.8) * 1.6));
       scoreMap[y * W + x] = s;
       hist[s]++;
     }
@@ -297,7 +487,7 @@ function buildScoreMap(roi: ImageData, pxPerMm: number): { scoreMap: Uint8Array;
       bestT = t;
     }
   }
-  return { scoreMap, defaultThreshold: Math.max(36, Math.min(130, bestT)) };
+  return { scoreMap, defaultThreshold: Math.max(36, Math.min(130, bestT)), resolvedBgMode };
 }
 
 export function thresholdAndCleanMask(scoreMap: Uint8Array, W: number, H: number, threshold: number): Uint8Array {
@@ -410,7 +600,8 @@ export function calibrateAndRectifyPhoto(
   sourceCanvas: HTMLCanvasElement,
   paper: PaperType,
   manualCornersPx?: Point2D[],
-  pxPerMm = 4.5
+  pxPerMm = 4.5,
+  bgMode: BgMode = 'auto'
 ): RectifiedWorkspace {
   const ctx = sourceCanvas.getContext('2d')!;
   const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
@@ -475,11 +666,14 @@ export function calibrateAndRectifyPhoto(
   const rh = Math.round((spec.heightMm - 2 * padY) * pxPerMm);
 
   const roiData = sheetCanvas.getContext('2d')!.getImageData(rx, ry, rw, rh);
-  const { scoreMap, defaultThreshold } = buildScoreMap(roiData, pxPerMm);
+  const { scoreMap, defaultThreshold, resolvedBgMode } = buildScoreMap(roiData, pxPerMm, bgMode);
   const mask = thresholdAndCleanMask(scoreMap, rw, rh, defaultThreshold);
 
   return {
     pose,
+    sourceCanvas,
+    manualCornersPx,
+    resolvedBgMode,
     sheetCanvas,
     roiData,
     roiOffsetMm: { x: padX, y: padY },
@@ -490,13 +684,21 @@ export function calibrateAndRectifyPhoto(
   };
 }
 
+/** Re-score existing rectified ROI when user switches Light / Dark mat mode. */
+export function rescoreWorkspaceBg(ws: RectifiedWorkspace, bgMode: BgMode): RectifiedWorkspace {
+  const { scoreMap, defaultThreshold, resolvedBgMode } = buildScoreMap(ws.roiData, ws.pxPerMm, bgMode);
+  const mask = thresholdAndCleanMask(scoreMap, ws.roiData.width, ws.roiData.height, defaultThreshold);
+  return { ...ws, scoreMap, defaultThreshold, resolvedBgMode, mask };
+}
+
 /** Convert current binary mask into clean parallax-corrected & printer-scale-calibrated ToolTrace objects. */
 export function extractToolsFromWorkspace(
   ws: RectifiedWorkspace,
   objectHeightMm: number,
   parallaxRatio: number,
   simplifyEpsMm = 0.55,
-  paperScale = 1.0
+  paperScale = 1.0,
+  contourMode: ContourSnapMode = 'free'
 ): ToolTrace[] {
   const s = Math.max(0.5, Math.min(1.5, paperScale));
   const { width: W, height: H } = ws.roiData;
@@ -531,24 +733,38 @@ export function extractToolsFromWorkspace(
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
 
-    const centeredCorr = corrected.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
-    const notches = computeAutoFingerNotches(centeredCorr, 11);
+    const baseCentered = corrected.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
+    const refined = refineContourPolygon(baseCentered, contourMode);
+    const notches = computeAutoFingerNotches(refined, 11);
+
+    let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
+    for (const p of refined) {
+      if (p.x < rMinX) rMinX = p.x;
+      if (p.x > rMaxX) rMaxX = p.x;
+      if (p.y < rMinY) rMinY = p.y;
+      if (p.y > rMaxY) rMaxY = p.y;
+    }
 
     traces.push({
       id: `tool_${Date.now()}_${idx}`,
       name: `Herramienta ${idx + 1}`,
       rawSheetPolygonMm: sheetPts,
       correctedSheetPolygonMm: corrected,
-      polygonMm: centeredCorr,
+      basePolygonMm: baseCentered,
+      polygonMm: refined,
       sheetCentroidMm: { x: cx, y: cy },
       offsetX: 0,
       offsetY: 0,
       rotationDeg: 0,
+      mirrorX: false,
+      customDepthMm: null,
+      toolLabel: '',
+      contourMode,
       objectHeightMm,
       parallaxRatio,
       maxParallaxShiftMm: maxShiftMm,
-      widthMm: (maxX - minX) * s,
-      heightMm: (maxY - minY) * s,
+      widthMm: rMaxX - rMinX,
+      heightMm: rMaxY - rMinY,
       fingerNotches: notches,
       createdAt: Date.now(),
     });
@@ -558,15 +774,17 @@ export function extractToolsFromWorkspace(
   return traces;
 }
 
-/** Recompute parallax & paper scale calibration on an existing ToolTrace live. */
+/** Recompute parallax, paper scale, or contour refinement on an existing ToolTrace live. */
 export function recomputeToolParallax(
   tool: ToolTrace,
   pose: CameraPose,
   objectHeightMm: number,
   parallaxRatio: number,
-  paperScale = 1.0
+  paperScale = 1.0,
+  contourModeOverride?: ContourSnapMode
 ): ToolTrace {
   const s = Math.max(0.5, Math.min(1.5, paperScale));
+  const mode = contourModeOverride ?? tool.contourMode ?? 'free';
   const { corrected, maxShiftMm } = applyParallaxToPolygon(
     tool.rawSheetPolygonMm,
     pose,
@@ -582,17 +800,27 @@ export function recomputeToolParallax(
   }
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
-  const centeredCorr = corrected.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
+  const baseCentered = corrected.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
+  const refined = refineContourPolygon(baseCentered, mode);
+  let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
+  for (const p of refined) {
+    if (p.x < rMinX) rMinX = p.x;
+    if (p.x > rMaxX) rMaxX = p.x;
+    if (p.y < rMinY) rMinY = p.y;
+    if (p.y > rMaxY) rMaxY = p.y;
+  }
   return {
     ...tool,
     correctedSheetPolygonMm: corrected,
-    polygonMm: centeredCorr,
+    basePolygonMm: baseCentered,
+    polygonMm: refined,
     sheetCentroidMm: { x: cx, y: cy },
+    contourMode: mode,
     objectHeightMm,
     parallaxRatio,
     maxParallaxShiftMm: maxShiftMm,
-    widthMm: (maxX - minX) * s,
-    heightMm: (maxY - minY) * s,
-    fingerNotches: computeAutoFingerNotches(centeredCorr, 11),
+    widthMm: rMaxX - rMinX,
+    heightMm: rMaxY - rMinY,
+    fingerNotches: computeAutoFingerNotches(refined, 11),
   };
 }

@@ -2,7 +2,8 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { BuiltCadResult } from '../lib/types';
+import { BuiltCadResult, Lang } from '../lib/types';
+import { STRINGS } from '../lib/i18n';
 
 interface Props {
   cad: BuiltCadResult | null;
@@ -10,9 +11,11 @@ interface Props {
   inlayColor: string;
   labelColor: string;
   loading: boolean;
+  lang?: Lang;
 }
 
-export function Viewport3D({ cad, bodyColor, inlayColor, labelColor, loading }: Props) {
+export function Viewport3D({ cad, bodyColor, inlayColor, labelColor, loading, lang = 'es' }: Props) {
+  const t = STRINGS[lang];
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const groupRef = useRef<THREE.Group | null>(null);
@@ -147,16 +150,21 @@ export function Viewport3D({ cad, bodyColor, inlayColor, labelColor, loading }: 
       addPart(p.positions, p.indices, labelMat, 0);
     });
 
-    // Fit camera nicely to bounding box
+    // Fit camera cleanly to bounding sphere accounting for both vertical and horizontal aspect FOV
     const box = new THREE.Box3().setFromObject(group);
     if (!box.isEmpty() && cameraRef.current && controlsRef.current) {
       const center = new THREE.Vector3();
-      const size = new THREE.Vector3();
+      const sphere = new THREE.Sphere();
       box.getCenter(center);
-      box.getSize(size);
-      const maxDim = Math.max(size.x, size.y, size.z, 40);
+      box.getBoundingSphere(sphere);
+      const cam = cameraRef.current;
+      const vFov = (cam.fov * Math.PI) / 180;
+      const hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.45, cam.aspect));
+      const minFov = Math.min(vFov, hFov);
+      const dist = (sphere.radius / Math.sin(minFov / 2)) * 1.12;
+      const dir = new THREE.Vector3(0.48, -0.78, 0.64).normalize();
       controlsRef.current.target.copy(center);
-      cameraRef.current.position.set(center.x + maxDim * 1.1, center.y - maxDim * 1.55, center.z + maxDim * 1.35);
+      cam.position.copy(center).addScaledVector(dir, dist);
       controlsRef.current.update();
     }
   }, [cad, bodyColor, inlayColor, labelColor]);
@@ -168,18 +176,18 @@ export function Viewport3D({ cad, bodyColor, inlayColor, labelColor, loading }: 
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-stone-950/70 backdrop-blur-xs">
           <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/40 bg-stone-900 px-4 py-2 text-xs font-mono text-amber-300">
             <span className="h-2 w-2 animate-ping rounded-full bg-amber-400" />
-            Generando malla estanca en WASM...
+            {t.loadingWasm}
           </div>
         </div>
       )}
       {!cad && !loading && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-stone-500">
-          <span className="text-sm font-medium">Vista previa 3D interactiva</span>
-          <span className="text-xs">Sube una foto o pulsa «Probar Demo 3D» para ver tu caja</span>
+          <span className="text-sm font-medium">{t.empty3dTitle}</span>
+          <span className="text-xs">{t.empty3dDesc}</span>
         </div>
       )}
       {cad && (
-        <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap gap-2 text-[11px] font-mono">
+        <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap gap-1.5 text-[11px] font-mono">
           <span className="rounded bg-stone-900/90 px-2 py-1 text-stone-200 border border-stone-700/80">
             {cad.stats.extentsMm[0]} × {cad.stats.extentsMm[1]} × {cad.stats.extentsMm[2]} mm
           </span>
@@ -189,11 +197,17 @@ export function Viewport3D({ cad, bodyColor, inlayColor, labelColor, loading }: 
             </span>
           )}
           <span className="rounded bg-stone-900/90 px-2 py-1 text-stone-300 border border-stone-700/80">
-            ~{cad.stats.estGramsPla} g PLA · ~{cad.stats.estMinutes} min
+            ~{cad.stats.estGramsPla} g PLA · ~{cad.stats.estMinutes} min · ~{cad.stats.estCostEur.toFixed(2)} €
+            {cad.stats.filamentSwaps > 0 ? ` · ${cad.stats.filamentSwaps} ${t.swapsLabel}` : ''}
           </span>
+          {cad.stats.bonusPocketActive && (
+            <span className="rounded bg-emerald-500/20 px-2 py-1 text-emerald-300 border border-emerald-500/40">
+              +Pocket PLA
+            </span>
+          )}
           {cad.stats.splitPartsCount > 1 && (
             <span className="rounded bg-sky-500/20 px-2 py-1 text-sky-300 border border-sky-500/40">
-              Auto-dividido ({cad.stats.splitPartsCount} piezas cola de milano)
+              Auto-Split ({cad.stats.splitPartsCount}×)
             </span>
           )}
         </div>

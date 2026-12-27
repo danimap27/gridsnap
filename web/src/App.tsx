@@ -4,13 +4,21 @@ import {
   Brush,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Crop,
   Download,
   Eraser,
   FileDown,
+  FileJson,
+  FlipHorizontal,
   Github,
   Grid3X3,
+  Languages,
   Layers,
+  LayoutGrid,
   Magnet,
+  Package,
   Plus,
   RotateCw,
   Ruler,
@@ -19,25 +27,48 @@ import {
   Trash2,
   Type,
   Upload,
+  Wrench,
+  X,
 } from 'lucide-react';
-import { BinConfig, BinMode, BuiltCadResult, PaperType, ToolTrace } from './lib/types';
+import {
+  BgMode,
+  BinConfig,
+  BinMode,
+  BuiltCadResult,
+  ContourSnapMode,
+  DRAWER_PRESETS,
+  LabelPosition,
+  Lang,
+  PaperType,
+  Point2D,
+  ToolTrace,
+} from './lib/types';
+import { detectInitialLang, STRINGS } from './lib/i18n';
+import { STARTER_PRESETS } from './lib/presets';
 import { generateSyntheticDemoCanvas } from './lib/aruco';
 import {
+  autoPackTools,
   calibrateAndRectifyPhoto,
   extractToolsFromWorkspace,
   recomputeToolParallax,
   RectifiedWorkspace,
+  rescoreWorkspaceBg,
   thresholdAndCleanMask,
 } from './lib/vision';
 import {
   buildBinaryStlBlob,
   buildCadInBrowser,
+  buildDrawerSpacersBlob,
+  buildGridfinityBaseplateBlob,
   buildMulticolor3mfBlob,
   buildSvg1to1Blob,
 } from './lib/cadEngine';
 import { downloadCalibrationPdf, GRIDSNAP_GITHUB_URL } from './lib/pdfSheet';
 import { Viewport3D } from './components/Viewport3D';
 import { ContourEditor2D } from './components/ContourEditor2D';
+import { PlateLayoutEditor2D } from './components/PlateLayoutEditor2D';
+import { ManualCornerModal } from './components/ManualCornerModal';
+import { LiveCameraModal } from './components/LiveCameraModal';
 
 const LIB_STORAGE_KEY = 'gridsnap_tool_library_v1';
 
@@ -51,11 +82,13 @@ const DEFAULT_BIN: BinConfig = {
   trayMarginMm: 6,
   cavityDepthMm: 12,
   clearanceMm: 0.6,
+  chamferMm: 1.0,
   floorMinMm: 2.0,
   magnets: true,
   screws: false,
   stackingLip: true,
   fingerNotches: true,
+  bonusPocket: false,
   shadowboardInlay: true,
   inlayThicknessMm: 0.6,
   bodyColor: '#292524',
@@ -65,6 +98,7 @@ const DEFAULT_BIN: BinConfig = {
   labelText: '',
   labelSizeMm: 7.5,
   labelStyle: 'flush',
+  labelPosition: 'front_rim',
   labelMulticolor: true,
   labelColor: '#f59e0b',
 };
@@ -79,7 +113,12 @@ function triggerDownload(blob: Blob, filename: string) {
 }
 
 export default function App() {
+  const [lang, setLang] = useState<Lang>(detectInitialLang);
+  const t = STRINGS[lang];
+
   const [paper, setPaper] = useState<PaperType>('A4');
+  const [bgMode, setBgMode] = useState<BgMode>('auto');
+  const [contourMode, setContourMode] = useState<ContourSnapMode>('free');
   const [measuredBarInput, setMeasuredBarInput] = useState<string>('100');
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
@@ -102,38 +141,71 @@ export default function App() {
   const [binCfg, setBinCfg] = useState<BinConfig>(DEFAULT_BIN);
   const [cad, setCad] = useState<BuiltCadResult | null>(null);
   const [cadLoading, setCadLoading] = useState(false);
-  const [activeView, setActiveView] = useState<'split' | '2d' | '3d'>('split');
+  const [activeView, setActiveView] = useState<'split' | '2d' | 'layout' | '3d'>('split');
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
+
+  // Modals & Drawer planner
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [showCornerModal, setShowCornerModal] = useState(false);
+  const [showPresetModal, setShowPresetModal] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerPresetId, setDrawerPresetId] = useState('ikea_alex_narrow');
+  const [drawerW, setDrawerW] = useState(292);
+  const [drawerD, setDrawerD] = useState(520);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const jsonImportRef = useRef<HTMLInputElement>(null);
+
+  const toggleLang = () => {
+    const next: Lang = lang === 'es' ? 'en' : 'es';
+    setLang(next);
+    try {
+      localStorage.setItem('gridsnap_lang_v1', next);
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     try {
-      localStorage.setItem(LIB_STORAGE_KEY, JSON.stringify(library.slice(0, 30)));
+      localStorage.setItem(LIB_STORAGE_KEY, JSON.stringify(library.slice(0, 40)));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [library]);
 
-  const paperScale = Math.max(0.75, Math.min(1.25, (Number.isFinite(measuredBarMm) && measuredBarMm > 0 ? measuredBarMm : 100) / 100));
+  const paperScale = Math.max(
+    0.75,
+    Math.min(1.25, (Number.isFinite(measuredBarMm) && measuredBarMm > 0 ? measuredBarMm : 100) / 100)
+  );
 
   // Process an HTMLCanvasElement through full ArUco + pose + segmentation pipeline
-  const runCalibrationOnCanvas = (srcCanvas: HTMLCanvasElement, defaultH = objectHeightMm, scaleOverride?: number) => {
+  const runCalibrationOnCanvas = (
+    srcCanvas: HTMLCanvasElement,
+    defaultH = objectHeightMm,
+    scaleOverride?: number,
+    manualCornersPx?: Point2D[],
+    openCornersOnFail = false
+  ) => {
     setErrorMsg('');
-    setStatusMsg('Detectando marcadores ArUco y calculando pose 3D...');
     try {
       const s = scaleOverride ?? paperScale;
-      const ws = calibrateAndRectifyPhoto(srcCanvas, paper);
+      const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode);
       setWorkspace(ws);
       setThreshold(ws.defaultThreshold);
-      const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s);
+      const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s, contourMode);
       setScannedTools(extracted);
       setPlateTools(extracted);
+      const bgLabel = ws.resolvedBgMode === 'dark' ? (lang === 'es' ? 'fondo oscuro' : 'dark mat') : '';
       setStatusMsg(
         ws.pose.mode === 'aruco'
-          ? `${ws.pose.markersFound}/4 ArUco OK · Cámara a ${Math.round(ws.pose.camZ * s)} mm (${ws.pose.tiltDeg.toFixed(1)}° incl.)`
-          : `Sin ArUco (${ws.pose.markersFound}/4) · Usando bordes de folio ${paper}`
+          ? `${ws.pose.markersFound}/4 ArUco OK · Z=${Math.round(ws.pose.camZ * s)} mm (${ws.pose.tiltDeg.toFixed(1)}°)${bgLabel ? ` · ${bgLabel}` : ''}`
+          : `${lang === 'es' ? 'Esquinas manuales' : 'Manual corners'} (${paper})${bgLabel ? ` · ${bgLabel}` : ''}`
       );
+      if (openCornersOnFail && !manualCornersPx && ws.pose.mode === 'manual_corners') {
+        setShowCornerModal(true);
+      }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error procesando imagen');
     }
@@ -145,7 +217,8 @@ export default function App() {
     setMeasuredBarMm(100);
     setObjectHeightMm(24);
     setParallaxRatio(1.0);
-    runCalibrationOnCanvas(demoCanvas, 24, 1.0);
+    setContourMode('free');
+    runCalibrationOnCanvas(demoCanvas, 24, 1.0, undefined, false);
   };
 
   const handleFileUpload = (file: File) => {
@@ -159,13 +232,51 @@ export default function App() {
       c.height = Math.round(img.height * scale);
       c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url);
-      runCalibrationOnCanvas(c);
+      runCalibrationOnCanvas(c, objectHeightMm, undefined, undefined, true);
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      setErrorMsg('No se pudo leer la imagen.');
+      setErrorMsg(lang === 'es' ? 'No se pudo leer la imagen.' : 'Could not read image.');
     };
     img.src = url;
+  };
+
+  // Switch light / dark mat background polarity live
+  const handleBgModeChange = (nextBg: BgMode) => {
+    setBgMode(nextBg);
+    if (!workspace) return;
+    const updatedWs = rescoreWorkspaceBg(workspace, nextBg);
+    setWorkspace(updatedWs);
+    setThreshold(updatedWs.defaultThreshold);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+    setScannedTools(extracted);
+    setPlateTools(extracted);
+  };
+
+  // Switch contour refinement (free / smooth / rect / circle / capsule) live
+  const handleContourModeChange = (nextMode: ContourSnapMode) => {
+    setContourMode(nextMode);
+    if (!workspace) return;
+    const updScanned = scannedTools.map((tool) =>
+      recomputeToolParallax(tool, workspace.pose, objectHeightMm, parallaxRatio, paperScale, nextMode)
+    );
+    setScannedTools(updScanned);
+    setPlateTools((prev) =>
+      prev.map((p) => {
+        const match = updScanned.find((u) => u.id === p.id);
+        return match
+          ? {
+              ...match,
+              offsetX: p.offsetX,
+              offsetY: p.offsetY,
+              rotationDeg: p.rotationDeg,
+              mirrorX: p.mirrorX,
+              customDepthMm: p.customDepthMm,
+              toolLabel: p.toolLabel,
+            }
+          : p;
+      })
+    );
   };
 
   // Re-threshold mask live when slider changes
@@ -176,7 +287,7 @@ export default function App() {
     const updatedMask = thresholdAndCleanMask(workspace.scoreMap, width, height, newT);
     const updatedWs = { ...workspace, mask: updatedMask };
     setWorkspace(updatedWs);
-    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
     setScannedTools(extracted);
     setPlateTools(extracted);
   };
@@ -184,7 +295,7 @@ export default function App() {
   // Re-extract after brush paint/erase stroke
   const handleMaskStrokeEnd = () => {
     if (!workspace) return;
-    const extracted = extractToolsFromWorkspace(workspace, objectHeightMm, parallaxRatio, 0.55, paperScale);
+    const extracted = extractToolsFromWorkspace(workspace, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
     setScannedTools(extracted);
     setPlateTools(extracted);
   };
@@ -194,12 +305,24 @@ export default function App() {
     setObjectHeightMm(newH);
     setParallaxRatio(newRatio);
     if (!workspace) return;
-    const updScanned = scannedTools.map((t) => recomputeToolParallax(t, workspace.pose, newH, newRatio, paperScale));
+    const updScanned = scannedTools.map((tool) =>
+      recomputeToolParallax(tool, workspace.pose, newH, newRatio, paperScale)
+    );
     setScannedTools(updScanned);
     setPlateTools((prev) =>
       prev.map((p) => {
         const match = updScanned.find((u) => u.id === p.id);
-        return match ? { ...match, offsetX: p.offsetX, offsetY: p.offsetY, rotationDeg: p.rotationDeg } : p;
+        return match
+          ? {
+              ...match,
+              offsetX: p.offsetX,
+              offsetY: p.offsetY,
+              rotationDeg: p.rotationDeg,
+              mirrorX: p.mirrorX,
+              customDepthMm: p.customDepthMm,
+              toolLabel: p.toolLabel,
+            }
+          : p;
       })
     );
   };
@@ -212,19 +335,29 @@ export default function App() {
     setMeasuredBarMm(parsed);
     const s = parsed / 100;
     if (!workspace) return;
-    const updScanned = scannedTools.map((t) =>
-      recomputeToolParallax(t, workspace.pose, objectHeightMm, parallaxRatio, s)
+    const updScanned = scannedTools.map((tool) =>
+      recomputeToolParallax(tool, workspace.pose, objectHeightMm, parallaxRatio, s)
     );
     setScannedTools(updScanned);
     setPlateTools((prev) =>
       prev.map((p) => {
         const match = updScanned.find((u) => u.id === p.id);
-        return match ? { ...match, offsetX: p.offsetX, offsetY: p.offsetY, rotationDeg: p.rotationDeg } : p;
+        return match
+          ? {
+              ...match,
+              offsetX: p.offsetX,
+              offsetY: p.offsetY,
+              rotationDeg: p.rotationDeg,
+              mirrorX: p.mirrorX,
+              customDepthMm: p.customDepthMm,
+              toolLabel: p.toolLabel,
+            }
+          : p;
       })
     );
     if (workspace.pose.mode === 'aruco') {
       setStatusMsg(
-        `${workspace.pose.markersFound}/4 ArUco OK · Cámara a ${Math.round(workspace.pose.camZ * s)} mm (${workspace.pose.tiltDeg.toFixed(1)}° incl.)`
+        `${workspace.pose.markersFound}/4 ArUco OK · Z=${Math.round(workspace.pose.camZ * s)} mm (${workspace.pose.tiltDeg.toFixed(1)}°)`
       );
     }
   };
@@ -257,23 +390,63 @@ export default function App() {
   }, [plateTools, binCfg]);
 
   const maxParallaxMm = useMemo(
-    () => (plateTools.length ? Math.max(...plateTools.map((t) => t.maxParallaxShiftMm)) : 0),
+    () => (plateTools.length ? Math.max(...plateTools.map((x) => x.maxParallaxShiftMm)) : 0),
     [plateTools]
   );
 
   const handleSaveToLibrary = (tool: ToolTrace) => {
-    const label = prompt('Nombre para guardar en tu librería local:', tool.name) || tool.name;
+    const label = prompt(lang === 'es' ? 'Nombre para guardar en tu librería local:' : 'Name for your local library:', tool.name) || tool.name;
     const saved: ToolTrace = { ...tool, id: `lib_${Date.now()}`, name: label, offsetX: 0, offsetY: 0, rotationDeg: 0 };
     setLibrary((prev) => [saved, ...prev]);
   };
 
-  const handleAddFromLibrary = (tool: ToolTrace) => {
-    // Place next to existing tools on the plate cleanly
-    const shiftY = plateTools.length * 42;
-    setPlateTools((prev) => [
-      ...prev,
-      { ...tool, id: `plate_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, offsetX: 0, offsetY: shiftY },
-    ]);
+  const handleAddToolToPlate = (tool: ToolTrace) => {
+    const nextList = [
+      ...plateTools,
+      {
+        ...tool,
+        id: `plate_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        offsetX: 0,
+        offsetY: plateTools.length * 38,
+      },
+    ];
+    setPlateTools(nextList.length > 1 ? autoPackTools(nextList) : nextList);
+  };
+
+  const handleAutoPack = () => {
+    if (!plateTools.length) return;
+    setPlateTools(autoPackTools(plateTools));
+  };
+
+  const handleExportProjectJson = () => {
+    const payload = {
+      app: 'GridSnap',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      binCfg,
+      plateTools,
+      library,
+    };
+    triggerDownload(
+      new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+      'gridsnap_project.gridsnap.json'
+    );
+  };
+
+  const handleImportProjectJson = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(String(reader.result || '{}'));
+        if (Array.isArray(data.library)) setLibrary(data.library);
+        if (Array.isArray(data.plateTools) && data.plateTools.length > 0) setPlateTools(data.plateTools);
+        if (data.binCfg && typeof data.binCfg === 'object') setBinCfg((prev) => ({ ...prev, ...data.binCfg }));
+        setErrorMsg('');
+      } catch {
+        setErrorMsg(lang === 'es' ? 'Archivo JSON no válido.' : 'Invalid JSON project file.');
+      }
+    };
+    reader.readAsText(file);
   };
 
   const handleQuickFitRingDownload = async () => {
@@ -282,10 +455,45 @@ export default function App() {
     triggerDownload(buildBinaryStlBlob(ringCad.mainParts), 'GridSnap_FitTestRing_3min.stl');
   };
 
+  const handleBaseplateDownload = async () => {
+    const gx = cad?.stats.gridUnits?.[0] ?? binCfg.gridX;
+    const gy = cad?.stats.gridUnits?.[1] ?? binCfg.gridY;
+    try {
+      const blob = await buildGridfinityBaseplateBlob(gx, gy, binCfg.magnets);
+      triggerDownload(blob, `GridSnap_Baseplate_${gx}x${gy}.stl`);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Error baseplate');
+    }
+  };
+
+  const handleDrawerSpacersDownload = async () => {
+    try {
+      const blob = await buildDrawerSpacersBlob(drawerW, drawerD);
+      triggerDownload(blob, `GridSnap_DrawerSpacers_${drawerW}x${drawerD}.stl`);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Error spacers');
+    }
+  };
+
+  const drawerGx = Math.max(1, Math.floor(drawerW / 42));
+  const drawerGy = Math.max(1, Math.floor(drawerD / 42));
+  const drawerGapX = Math.max(0, drawerW - drawerGx * 42);
+  const drawerGapY = Math.max(0, drawerD - drawerGy * 42);
+
+  // Compute active color count for the 3MF button dynamically
+  const hasAnyLabelText =
+    binCfg.labelText.trim().length > 0 || plateTools.some((pt) => (pt.toolLabel || '').trim().length > 0);
+  const hasFloorInlay = binCfg.mode !== 'fit_test_ring' && binCfg.shadowboardInlay;
+  const hasMultiLabel = binCfg.mode !== 'fit_test_ring' && binCfg.labelMulticolor && hasAnyLabelText;
+  const labelUsesThird =
+    hasFloorInlay && hasMultiLabel && binCfg.labelColor.toLowerCase() !== binCfg.inlayColor.toLowerCase();
+  const activeColorCount =
+    1 + (hasFloorInlay ? 1 : 0) + (hasMultiLabel && (!hasFloorInlay || labelUsesThird) ? 1 : 0);
+
   return (
     <div className="flex min-h-screen flex-col bg-stone-950 text-stone-100">
       {/* Top Precision Header */}
-      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 bg-stone-950/90 px-4 py-3 backdrop-blur-md">
+      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-stone-800 bg-stone-950/90 px-4 py-2.5 backdrop-blur-md">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500 text-stone-950 shadow-sm shadow-amber-500/30">
             <Grid3X3 className="h-5 w-5 stroke-[2.4]" />
@@ -294,44 +502,57 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-stone-50">GridSnap</h1>
               <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-emerald-300 border border-emerald-500/30">
-                100% LOCAL · MIT
+                {t.badgeLocal}
               </span>
             </div>
-            <p className="text-[11px] text-stone-400">
-              Foto → Gridfinity / Bandeja / SVG 1:1 con corrección real de paralaje 3D
-            </p>
+            <p className="text-[11px] text-stone-400">{t.tagline}</p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={toggleLang}
+            className="flex items-center gap-1 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1.5 font-mono text-xs font-semibold text-stone-200 hover:border-amber-500/60 cursor-pointer"
+            title="Switch Español / English"
+          >
+            <Languages className="h-3.5 w-3.5 text-amber-400" />
+            {lang.toUpperCase()}
+          </button>
           <a
             href={GRIDSNAP_GITHUB_URL}
             target="_blank"
             rel="noreferrer"
-            className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-3 py-1.5 text-xs font-medium text-stone-200 hover:border-stone-500 hover:bg-stone-800"
+            className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-stone-200 hover:border-stone-500 hover:bg-stone-800"
           >
             <Github className="h-3.5 w-3.5 text-stone-300" />
             GitHub
           </a>
           <button
             onClick={() => downloadCalibrationPdf(paper)}
-            className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-3 py-1.5 text-xs font-medium text-stone-200 hover:border-stone-500 hover:bg-stone-800 cursor-pointer"
+            className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-stone-200 hover:border-stone-500 hover:bg-stone-800 cursor-pointer"
           >
             <FileDown className="h-3.5 w-3.5 text-amber-400" />
-            Plantilla PDF {paper}
+            {t.btnPdf} {paper}
+          </button>
+          <button
+            onClick={() => setShowPresetModal(true)}
+            className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-stone-200 hover:border-amber-500/60 hover:bg-stone-800 cursor-pointer"
+          >
+            <Wrench className="h-3.5 w-3.5 text-sky-400" />
+            {t.btnPresets}
           </button>
           <button
             onClick={handleLoadDemo}
             className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-stone-950 hover:bg-amber-400 cursor-pointer shadow-sm shadow-amber-500/20"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Probar Demo 3D
+            {t.btnDemo}
           </button>
         </div>
       </header>
 
       {/* Main 2-column Studio */}
-      <div className="grid flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-[380px_1fr]">
+      <div className="grid flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-[390px_1fr]">
         {/* LEFT SIDEBAR — Controls */}
         <aside className="flex flex-col gap-3 overflow-y-auto pr-0.5">
           {/* Card 1: Photo & Calibration */}
@@ -339,7 +560,7 @@ export default function App() {
             <div className="mb-2.5 flex items-center justify-between">
               <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-300">
                 <Camera className="h-3.5 w-3.5 text-amber-400" />
-                1. Foto y Calibración
+                {t.sec1Title}
               </h2>
               <div className="flex rounded-md border border-stone-700 bg-stone-950 p-0.5 text-[11px] font-mono">
                 {(['A4', 'LETTER'] as PaperType[]).map((p) => (
@@ -360,36 +581,67 @@ export default function App() {
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              capture="environment"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) handleFileUpload(f);
               }}
             />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-stone-600 bg-stone-950/60 py-3 text-xs font-medium text-stone-200 hover:border-amber-500 hover:text-amber-300 cursor-pointer"
-            >
-              <Upload className="h-4 w-4 text-amber-400" />
-              Subir foto o abrir cámara del móvil
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-stone-600 bg-stone-950/60 py-2.5 px-2 text-[11px] font-medium text-stone-200 hover:border-amber-500 hover:text-amber-300 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">{t.uploadPrompt}</span>
+              </button>
+              <button
+                onClick={() => setShowCameraModal(true)}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-stone-700 bg-stone-950/70 py-2.5 px-2 text-[11px] font-medium text-stone-200 hover:border-emerald-500/70 hover:text-emerald-300 cursor-pointer"
+              >
+                <Camera className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">{t.btnCamera}</span>
+              </button>
+            </div>
+
+            {/* Background mode selector (Light paper vs Dark cutting mat for shiny chrome/white tools!) */}
+            <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-stone-400">{t.bgModeLabel}:</span>
+              <div className="flex rounded-md border border-stone-800 bg-stone-950 p-0.5 text-[10px]">
+                {(
+                  [
+                    ['auto', t.bgAuto],
+                    ['light', t.bgLight],
+                    ['dark', t.bgDark],
+                  ] as [BgMode, string][]
+                ).map(([m, lbl]) => (
+                  <button
+                    key={m}
+                    onClick={() => handleBgModeChange(m)}
+                    className={`rounded px-1.5 py-0.5 cursor-pointer ${
+                      bgMode === m ? 'bg-stone-800 text-amber-300 font-semibold' : 'text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             {/* 100 mm Printed Bar Scale Calibration */}
-            <div className="mt-3 rounded-lg border border-stone-800 bg-stone-950/60 p-2.5 text-[11px]">
+            <div className="mt-2.5 rounded-lg border border-stone-800 bg-stone-950/60 p-2.5 text-[11px]">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-stone-200">Escala papel (barra 100 mm)</span>
+                <span className="font-medium text-stone-200">{t.barScaleTitle}</span>
                 {Math.abs(measuredBarMm - 100) >= 0.05 ? (
                   <button
                     onClick={() => handleMeasuredBarChange('100')}
                     className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 cursor-pointer"
-                    title="Restablecer a 100.0 mm"
                   >
-                    {(paperScale * 100).toFixed(1)}% · Reset
+                    {(paperScale * 100).toFixed(1)}% · {t.barReset}
                   </button>
                 ) : (
                   <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 border border-emerald-500/30">
-                    100% exacto
+                    {t.barExact}
                   </span>
                 )}
               </div>
@@ -407,15 +659,24 @@ export default function App() {
                   Factor ×{paperScale.toFixed(4)}
                 </span>
               </div>
-              <p className="mt-1.5 text-[10px] leading-relaxed text-stone-400">
-                Mide la línea superior de 100 mm en el folio impreso. Si tu impresora redujo la hoja (ej. 96,5 mm), introdúcelo aquí y se recalibra todo al vuelo.
-              </p>
+              <p className="mt-1.5 text-[10px] leading-relaxed text-stone-400">{t.barHint}</p>
             </div>
 
             {statusMsg && (
-              <div className="mt-2.5 flex items-center gap-1.5 rounded-md bg-emerald-950/50 border border-emerald-800/60 px-2.5 py-1.5 text-[11px] font-mono text-emerald-300">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span>{statusMsg}</span>
+              <div className="mt-2 flex items-center justify-between gap-1.5 rounded-md bg-emerald-950/50 border border-emerald-800/60 px-2.5 py-1.5 text-[11px] font-mono text-emerald-300">
+                <span className="flex items-center gap-1.5 truncate">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{statusMsg}</span>
+                </span>
+                {workspace && (
+                  <button
+                    onClick={() => setShowCornerModal(true)}
+                    className="flex shrink-0 items-center gap-1 rounded bg-stone-900/90 border border-stone-700 px-1.5 py-0.5 text-[10px] text-amber-300 hover:border-amber-500 cursor-pointer"
+                  >
+                    <Crop className="h-3 w-3" />
+                    {t.adjustCorners}
+                  </button>
+                )}
               </div>
             )}
             {errorMsg && (
@@ -430,11 +691,11 @@ export default function App() {
             <h2 className="mb-3 flex items-center justify-between text-xs font-bold uppercase tracking-wider text-stone-300">
               <span className="flex items-center gap-2">
                 <Ruler className="h-3.5 w-3.5 text-amber-400" />
-                2. Paralaje 3D y Contorno
+                {t.sec2Title}
               </span>
               {maxParallaxMm > 0.1 && (
                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                  −{maxParallaxMm.toFixed(1)} mm corregido
+                  −{maxParallaxMm.toFixed(1)} mm {t.correctedBadge}
                 </span>
               )}
             </h2>
@@ -442,7 +703,7 @@ export default function App() {
             <div className="space-y-3 text-xs">
               <div>
                 <div className="mb-1 flex justify-between">
-                  <span className="text-stone-300">Altura/grosor herramienta (h)</span>
+                  <span className="text-stone-300">{t.toolHeight}</span>
                   <span className="font-mono text-amber-300">{objectHeightMm} mm</span>
                 </div>
                 <input
@@ -463,7 +724,7 @@ export default function App() {
                         : 'border-stone-700 bg-stone-950 text-stone-400'
                     }`}
                   >
-                    Borde plano (100% h)
+                    {t.flatEdge}
                   </button>
                   <button
                     onClick={() => handleHeightParallaxChange(objectHeightMm, 0.5)}
@@ -473,14 +734,14 @@ export default function App() {
                         : 'border-stone-700 bg-stone-950 text-stone-400'
                     }`}
                   >
-                    Mango cilíndrico (50% h)
+                    {t.cylHandle}
                   </button>
                 </div>
               </div>
 
               <div>
                 <div className="mb-1 flex justify-between">
-                  <span className="text-stone-300">Supresión de sombras (umbral)</span>
+                  <span className="text-stone-300">{t.shadowThresh}</span>
                   <span className="font-mono text-stone-300">{threshold}</span>
                 </div>
                 <input
@@ -494,9 +755,38 @@ export default function App() {
                 />
               </div>
 
+              {/* Contour Smoothing & Geometric Primitive Snap */}
+              <div>
+                <div className="mb-1 text-[11px] text-stone-400">{t.contourRefinement}:</div>
+                <div className="grid grid-cols-5 gap-1 text-[10px]">
+                  {(
+                    [
+                      ['free', t.cFree],
+                      ['smooth', t.cSmooth],
+                      ['rect', t.cRect],
+                      ['circle', t.cCircle],
+                      ['capsule', t.cCapsule],
+                    ] as [ContourSnapMode, string][]
+                  ).map(([cm, lbl]) => (
+                    <button
+                      key={cm}
+                      onClick={() => handleContourModeChange(cm)}
+                      disabled={!workspace}
+                      className={`rounded py-1 border cursor-pointer disabled:opacity-40 ${
+                        contourMode === cm
+                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-200 font-semibold'
+                          : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Interactive Mask Paint/Erase Brush */}
-              <div className="flex items-center justify-between gap-1.5 pt-1">
-                <span className="text-[11px] text-stone-400">Retoque manual 2D:</span>
+              <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                <span className="text-[11px] text-stone-400">{t.manualRetouch}</span>
                 <div className="flex gap-1">
                   <button
                     onClick={() => setBrushMode(brushMode === 'add' ? 'none' : 'add')}
@@ -506,7 +796,7 @@ export default function App() {
                         : 'border-stone-700 bg-stone-950 text-stone-300'
                     }`}
                   >
-                    <Brush className="h-3 w-3" /> Añadir
+                    <Brush className="h-3 w-3" /> {t.brushAdd}
                   </button>
                   <button
                     onClick={() => setBrushMode(brushMode === 'erase' ? 'none' : 'erase')}
@@ -516,13 +806,13 @@ export default function App() {
                         : 'border-stone-700 bg-stone-950 text-stone-300'
                     }`}
                   >
-                    <Eraser className="h-3 w-3" /> Borrar
+                    <Eraser className="h-3 w-3" /> {t.brushErase}
                   </button>
                 </div>
               </div>
               {brushMode !== 'none' && (
                 <div className="flex items-center gap-2 text-[11px] text-stone-400">
-                  <span>Radio pincel:</span>
+                  <span>{t.brushRadius}</span>
                   <input
                     type="range"
                     min={1.5}
@@ -542,16 +832,16 @@ export default function App() {
           <section className="rounded-xl border border-stone-800 bg-stone-900/70 p-3.5">
             <h2 className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-300">
               <Box className="h-3.5 w-3.5 text-amber-400" />
-              3. Configuración 3D
+              {t.sec3Title}
             </h2>
 
             {/* Mode selector */}
             <div className="mb-3 grid grid-cols-3 gap-1 rounded-lg bg-stone-950 p-1 text-[11px] font-medium border border-stone-800">
               {(
                 [
-                  ['gridfinity', 'Gridfinity'],
-                  ['flat_tray', 'Bandeja plana'],
-                  ['fit_test_ring', 'Anillo 3 min'],
+                  ['gridfinity', t.modeGf],
+                  ['flat_tray', t.modeTray],
+                  ['fit_test_ring', t.modeRing],
                 ] as [BinMode, string][]
               ).map(([m, label]) => (
                 <button
@@ -569,7 +859,7 @@ export default function App() {
             <div className="space-y-3 text-xs">
               <div>
                 <div className="mb-1 flex justify-between">
-                  <span className="text-stone-300">Holgura de encaje (por lado)</span>
+                  <span className="text-stone-300">{t.clearance}</span>
                   <span className="font-mono text-amber-300">+{binCfg.clearanceMm.toFixed(1)} mm</span>
                 </div>
                 <input
@@ -584,27 +874,44 @@ export default function App() {
               </div>
 
               {binCfg.mode !== 'fit_test_ring' && (
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-stone-300">Profundidad del hueco</span>
-                    <span className="font-mono text-stone-200">{binCfg.cavityDepthMm} mm</span>
+                <>
+                  <div>
+                    <div className="mb-1 flex justify-between">
+                      <span className="text-stone-300">{t.cavityDepth}</span>
+                      <span className="font-mono text-stone-200">{binCfg.cavityDepthMm} mm</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={4}
+                      max={45}
+                      step={1}
+                      value={binCfg.cavityDepthMm}
+                      onChange={(e) => setBinCfg((c) => ({ ...c, cavityDepthMm: Number(e.target.value) }))}
+                      className="w-full"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={4}
-                    max={45}
-                    step={1}
-                    value={binCfg.cavityDepthMm}
-                    onChange={(e) => setBinCfg((c) => ({ ...c, cavityDepthMm: Number(e.target.value) }))}
-                    className="w-full"
-                  />
-                </div>
+                  <div>
+                    <div className="mb-1 flex justify-between">
+                      <span className="text-stone-300">{t.topChamfer}</span>
+                      <span className="font-mono text-stone-200">{binCfg.chamferMm.toFixed(1)} mm</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2.4}
+                      step={0.2}
+                      value={binCfg.chamferMm}
+                      onChange={(e) => setBinCfg((c) => ({ ...c, chamferMm: Number(e.target.value) }))}
+                      className="w-full"
+                    />
+                  </div>
+                </>
               )}
 
               {binCfg.mode === 'gridfinity' && (
                 <div className="space-y-2 rounded-lg border border-stone-800 bg-stone-950/60 p-2.5">
                   <label className="flex items-center justify-between text-[11px]">
-                    <span className="text-stone-300">Auto-ajustar rejilla mínima (42 mm)</span>
+                    <span className="text-stone-300">{t.autoGrid}</span>
                     <input
                       type="checkbox"
                       checked={binCfg.autoGrid}
@@ -614,7 +921,7 @@ export default function App() {
                   {!binCfg.autoGrid && (
                     <div className="grid grid-cols-2 gap-2 pt-1">
                       <label className="text-[11px] text-stone-400">
-                        Unidades X
+                        {t.unitsX}
                         <input
                           type="number"
                           min={1}
@@ -625,7 +932,7 @@ export default function App() {
                         />
                       </label>
                       <label className="text-[11px] text-stone-400">
-                        Unidades Y
+                        {t.unitsY}
                         <input
                           type="number"
                           min={1}
@@ -638,7 +945,7 @@ export default function App() {
                     </div>
                   )}
                   <div className="flex items-center justify-between pt-1">
-                    <span className="text-[11px] text-stone-300">Altura mínima (unidades 7 mm)</span>
+                    <span className="text-[11px] text-stone-300">{t.minHeight}</span>
                     <span className="font-mono text-stone-200">{binCfg.heightUnits}u ({binCfg.heightUnits * 7} mm)</span>
                   </div>
                   <input
@@ -661,7 +968,7 @@ export default function App() {
                     checked={binCfg.fingerNotches}
                     onChange={(e) => setBinCfg((c) => ({ ...c, fingerNotches: e.target.checked }))}
                   />
-                  <span>Rebajes dedos</span>
+                  <span>{t.fingerNotches}</span>
                 </label>
                 {binCfg.mode === 'gridfinity' && (
                   <>
@@ -672,7 +979,7 @@ export default function App() {
                         onChange={(e) => setBinCfg((c) => ({ ...c, magnets: e.target.checked }))}
                       />
                       <Magnet className="h-3 w-3 text-stone-400" />
-                      <span>Imanes 6×2</span>
+                      <span>{t.magnets}</span>
                     </label>
                     <label className="flex items-center gap-2 rounded border border-stone-800 bg-stone-950/60 px-2.5 py-1.5 cursor-pointer">
                       <input
@@ -680,7 +987,7 @@ export default function App() {
                         checked={binCfg.stackingLip}
                         onChange={(e) => setBinCfg((c) => ({ ...c, stackingLip: e.target.checked }))}
                       />
-                      <span>Labio apilable</span>
+                      <span>{t.stackingLip}</span>
                     </label>
                     <label className="flex items-center gap-2 rounded border border-stone-800 bg-stone-950/60 px-2.5 py-1.5 cursor-pointer">
                       <input
@@ -688,19 +995,33 @@ export default function App() {
                         checked={binCfg.screws}
                         onChange={(e) => setBinCfg((c) => ({ ...c, screws: e.target.checked }))}
                       />
-                      <span>Tornillos M3</span>
+                      <span>{t.screws}</span>
                     </label>
                   </>
                 )}
               </div>
 
-              {/* 2-Color Shadowboard + Printer Bed Auto-Split */}
+              {binCfg.mode !== 'fit_test_ring' && (
+                <label className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-2 text-[11px] text-emerald-200 cursor-pointer">
+                  <span className="flex items-center gap-1.5">
+                    <Package className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                    {t.bonusPocket}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={binCfg.bonusPocket}
+                    onChange={(e) => setBinCfg((c) => ({ ...c, bonusPocket: e.target.checked }))}
+                  />
+                </label>
+              )}
+
+              {/* Multicolor Shadowboard + Labels + Auto-Split */}
               {binCfg.mode !== 'fit_test_ring' && (
                 <div className="space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
                   <label className="flex items-center justify-between text-[11px] font-medium text-amber-200 cursor-pointer">
                     <span className="flex items-center gap-1.5">
                       <Layers className="h-3.5 w-3.5 text-amber-400" />
-                      Fondo contraste 2 colores (3MF AD5X/AMS)
+                      {t.shadowboard}
                     </span>
                     <input
                       type="checkbox"
@@ -711,7 +1032,7 @@ export default function App() {
                   {binCfg.shadowboardInlay && (
                     <div className="flex items-center gap-3 pt-1 text-[11px]">
                       <label className="flex items-center gap-1.5 text-stone-300">
-                        Caja
+                        {t.colorBody}
                         <input
                           type="color"
                           value={binCfg.bodyColor}
@@ -720,7 +1041,7 @@ export default function App() {
                         />
                       </label>
                       <label className="flex items-center gap-1.5 text-stone-300">
-                        Fondo hueco
+                        {t.colorFloor}
                         <input
                           type="color"
                           value={binCfg.inlayColor}
@@ -731,32 +1052,55 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Multicolor / Engraved Tool Label (Words & Numbers!) */}
+                  {/* Multicolor / Engraved Tool Label */}
                   <div className="space-y-2 border-t border-stone-800 pt-2">
                     <label className="flex items-center justify-between text-[11px] font-medium text-stone-200">
                       <span className="flex items-center gap-1.5">
                         <Type className="h-3.5 w-3.5 text-amber-400" />
-                        Etiqueta herramienta (letras / números)
+                        {t.labelHeader}
                       </span>
                       {binCfg.labelText.trim() && (
                         <button
                           onClick={() => setBinCfg((c) => ({ ...c, labelText: '' }))}
                           className="text-[10px] text-stone-400 hover:text-stone-200 cursor-pointer"
                         >
-                          Quitar
+                          {t.labelRemove}
                         </button>
                       )}
                     </label>
                     <input
                       type="text"
                       maxLength={24}
-                      placeholder="Ej: 10mm · TORX T20 · ALICATES"
+                      placeholder={t.labelPlaceholder}
                       value={binCfg.labelText}
                       onChange={(e) => setBinCfg((c) => ({ ...c, labelText: e.target.value }))}
                       className="w-full rounded-md border border-stone-700 bg-stone-950 px-2.5 py-1.5 font-mono text-xs text-stone-100 placeholder:text-stone-600 focus:border-amber-500 focus:outline-none"
                     />
-                    {binCfg.labelText.trim() && (
+                    {hasAnyLabelText && (
                       <div className="space-y-2">
+                        {/* Label Position: Front Rim / Inside Cavity / Back Rim */}
+                        <div className="grid grid-cols-3 gap-1 text-[10px]">
+                          {(
+                            [
+                              ['front_rim', t.posFront],
+                              ['inside_cavity', t.posInside],
+                              ['back_rim', t.posBack],
+                            ] as [LabelPosition, string][]
+                          ).map(([pos, lbl]) => (
+                            <button
+                              key={pos}
+                              onClick={() => setBinCfg((c) => ({ ...c, labelPosition: pos }))}
+                              className={`rounded py-1 border cursor-pointer ${
+                                binCfg.labelPosition === pos
+                                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200 font-semibold'
+                                  : 'border-stone-800 bg-stone-950 text-stone-400'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <label className="flex items-center gap-1.5 text-stone-200 cursor-pointer">
                             <input
@@ -764,16 +1108,15 @@ export default function App() {
                               checked={binCfg.labelMulticolor}
                               onChange={(e) => setBinCfg((c) => ({ ...c, labelMulticolor: e.target.checked }))}
                             />
-                            <span>Texto multicolor (3MF)</span>
+                            <span>{t.labelMulti}</span>
                           </label>
                           {binCfg.labelMulticolor && (
                             <div className="flex items-center gap-1.5">
                               <span className="rounded bg-stone-900 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 border border-stone-700">
-                                Ext {binCfg.shadowboardInlay && binCfg.labelColor.toLowerCase() !== binCfg.inlayColor.toLowerCase() ? '3' : '2'}
+                                Ext {labelUsesThird ? '3' : '2'}
                               </span>
                               <input
                                 type="color"
-                                title="Color del texto (si es igual al fondo usa Extrusor 2; si es distinto usa Extrusor 3)"
                                 value={binCfg.labelColor}
                                 onChange={(e) => setBinCfg((c) => ({ ...c, labelColor: e.target.value }))}
                                 className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
@@ -782,7 +1125,7 @@ export default function App() {
                           )}
                         </div>
                         <div className="flex items-center justify-between text-[11px] text-stone-400">
-                          <span>Tamaño texto</span>
+                          <span>{t.labelSize}</span>
                           <span className="font-mono text-stone-200">{binCfg.labelSizeMm.toFixed(1)} mm</span>
                         </div>
                         <input
@@ -794,34 +1137,36 @@ export default function App() {
                           onChange={(e) => setBinCfg((c) => ({ ...c, labelSizeMm: Number(e.target.value) }))}
                           className="w-full"
                         />
-                        <div className="flex gap-1.5 text-[11px]">
-                          <button
-                            onClick={() => setBinCfg((c) => ({ ...c, labelStyle: 'flush' }))}
-                            className={`flex-1 rounded py-1 border cursor-pointer ${
-                              binCfg.labelStyle === 'flush'
-                                ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
-                                : 'border-stone-700 bg-stone-950 text-stone-400'
-                            }`}
-                          >
-                            {binCfg.labelMulticolor ? 'Enrasado (liso)' : 'Grabado (hundido)'}
-                          </button>
-                          <button
-                            onClick={() => setBinCfg((c) => ({ ...c, labelStyle: 'raised' }))}
-                            className={`flex-1 rounded py-1 border cursor-pointer ${
-                              binCfg.labelStyle === 'raised'
-                                ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
-                                : 'border-stone-700 bg-stone-950 text-stone-400'
-                            }`}
-                          >
-                            En relieve (+0,6 mm)
-                          </button>
-                        </div>
+                        {binCfg.labelPosition !== 'inside_cavity' && (
+                          <div className="flex gap-1.5 text-[11px]">
+                            <button
+                              onClick={() => setBinCfg((c) => ({ ...c, labelStyle: 'flush' }))}
+                              className={`flex-1 rounded py-1 border cursor-pointer ${
+                                binCfg.labelStyle === 'flush'
+                                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                                  : 'border-stone-700 bg-stone-950 text-stone-400'
+                              }`}
+                            >
+                              {binCfg.labelMulticolor ? t.labelFlush : t.labelEngraved}
+                            </button>
+                            <button
+                              onClick={() => setBinCfg((c) => ({ ...c, labelStyle: 'raised' }))}
+                              className={`flex-1 rounded py-1 border cursor-pointer ${
+                                binCfg.labelStyle === 'raised'
+                                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                                  : 'border-stone-700 bg-stone-950 text-stone-400'
+                              }`}
+                            >
+                              {t.labelRaised}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
 
                   <div className="flex items-center justify-between border-t border-stone-800 pt-2 text-[11px]">
-                    <span className="text-stone-400">Cama + Auto-Split cola de milano:</span>
+                    <span className="text-stone-400">{t.bedSplit}</span>
                     <select
                       value={binCfg.printerBedMm}
                       onChange={(e) => setBinCfg((c) => ({ ...c, printerBedMm: Number(e.target.value) as 180 | 220 | 256 }))}
@@ -837,46 +1182,97 @@ export default function App() {
             </div>
           </section>
 
-          {/* Card 4: Multi-Tool Plate & Local Library */}
+          {/* Card 4: Multi-Tool Plate, Per-Tool Depth/Label & JSON Library */}
           <section className="rounded-xl border border-stone-800 bg-stone-900/70 p-3.5">
-            <h2 className="mb-2 flex items-center justify-between text-xs font-bold uppercase tracking-wider text-stone-300">
-              <span>Herramientas en la caja ({plateTools.length})</span>
-            </h2>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-stone-300">
+                {t.sec4Title} ({plateTools.length})
+              </h2>
+              {plateTools.length > 0 && (
+                <button
+                  onClick={handleAutoPack}
+                  className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                >
+                  <LayoutGrid className="h-3 w-3" />
+                  {t.autoPack}
+                </button>
+              )}
+            </div>
             {plateTools.length === 0 ? (
-              <p className="text-[11px] text-stone-500">Escanea una herramienta o añade una de tu librería local.</p>
+              <p className="text-[11px] text-stone-500">{t.emptyTools}</p>
             ) : (
-              <div className="space-y-1.5">
-                {plateTools.map((t) => (
+              <div className="space-y-2">
+                {plateTools.map((pt) => (
                   <div
-                    key={t.id}
+                    key={pt.id}
                     className="flex flex-col gap-1.5 rounded-lg border border-stone-800 bg-stone-950/70 p-2 text-[11px]"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-stone-200">{t.name}</span>
+                      <span className="font-medium text-stone-200">{pt.name}</span>
                       <span className="font-mono text-stone-400">
-                        {t.widthMm.toFixed(1)}×{t.heightMm.toFixed(1)} mm
+                        {pt.widthMm.toFixed(1)}×{pt.heightMm.toFixed(1)} mm
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         onClick={() =>
                           setPlateTools((prev) =>
-                            prev.map((x) => (x.id === t.id ? { ...x, rotationDeg: (x.rotationDeg + 90) % 360 } : x))
+                            prev.map((x) => (x.id === pt.id ? { ...x, rotationDeg: (x.rotationDeg + 45) % 360 } : x))
                           )
                         }
                         className="flex items-center gap-1 rounded border border-stone-700 px-1.5 py-0.5 text-stone-300 hover:bg-stone-800 cursor-pointer"
-                        title="Rotar 90°"
                       >
-                        <RotateCw className="h-3 w-3" /> {t.rotationDeg}°
+                        <RotateCw className="h-3 w-3" /> {pt.rotationDeg}°
                       </button>
                       <button
-                        onClick={() => handleSaveToLibrary(t)}
-                        className="rounded border border-stone-700 px-1.5 py-0.5 text-amber-300 hover:bg-stone-800 cursor-pointer"
+                        onClick={() =>
+                          setPlateTools((prev) =>
+                            prev.map((x) => (x.id === pt.id ? { ...x, mirrorX: !x.mirrorX } : x))
+                          )
+                        }
+                        className={`flex items-center gap-1 rounded border px-1.5 py-0.5 cursor-pointer ${
+                          pt.mirrorX ? 'border-amber-500/60 text-amber-200 bg-amber-500/15' : 'border-stone-700 text-stone-300'
+                        }`}
+                        title={t.mirrorBtn}
                       >
-                        Guardar
+                        <FlipHorizontal className="h-3 w-3" />
+                      </button>
+                      <label className="flex items-center gap-1 text-[10px] text-stone-400">
+                        {t.depthShort}:
+                        <input
+                          type="number"
+                          min={4}
+                          max={45}
+                          placeholder={String(binCfg.cavityDepthMm)}
+                          value={pt.customDepthMm ?? ''}
+                          onChange={(e) => {
+                            const v = e.target.value ? Number(e.target.value) : null;
+                            setPlateTools((prev) => prev.map((x) => (x.id === pt.id ? { ...x, customDepthMm: v } : x)));
+                          }}
+                          className="w-11 rounded border border-stone-700 bg-stone-900 px-1 py-0.5 font-mono text-[10px] text-stone-100"
+                        />
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={12}
+                        placeholder={`${t.labelShort}...`}
+                        value={pt.toolLabel ?? ''}
+                        onChange={(e) =>
+                          setPlateTools((prev) =>
+                            prev.map((x) => (x.id === pt.id ? { ...x, toolLabel: e.target.value } : x))
+                          )
+                        }
+                        className="w-16 rounded border border-stone-700 bg-stone-900 px-1.5 py-0.5 font-mono text-[10px] text-amber-200 placeholder:text-stone-600"
+                        title={lang === 'es' ? 'Etiqueta individual dentro de este hueco' : 'Per-tool inside-cavity label'}
+                      />
+                      <button
+                        onClick={() => handleSaveToLibrary(pt)}
+                        className="rounded border border-stone-700 px-1.5 py-0.5 text-[10px] text-amber-300 hover:bg-stone-800 cursor-pointer"
+                      >
+                        {t.saveBtn}
                       </button>
                       <button
-                        onClick={() => setPlateTools((prev) => prev.filter((x) => x.id !== t.id))}
+                        onClick={() => setPlateTools((prev) => prev.filter((x) => x.id !== pt.id))}
                         className="ml-auto rounded p-0.5 text-stone-500 hover:text-red-400 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -887,16 +1283,44 @@ export default function App() {
               </div>
             )}
 
-            {library.length > 0 && (
-              <div className="mt-3 border-t border-stone-800 pt-2.5">
-                <p className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-stone-400">
-                  Mi librería guardada ({library.length})
-                </p>
+            {/* Local Library + Portable JSON Backup */}
+            <div className="mt-3 border-t border-stone-800 pt-2.5">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                  {t.myLibrary} ({library.length})
+                </span>
+                <div className="flex gap-1">
+                  <button
+                    onClick={handleExportProjectJson}
+                    className="flex items-center gap-1 rounded border border-stone-700 bg-stone-950 px-1.5 py-0.5 text-[10px] text-stone-300 hover:border-amber-500 cursor-pointer"
+                  >
+                    <FileJson className="h-3 w-3 text-amber-400" />
+                    {t.exportJson}
+                  </button>
+                  <button
+                    onClick={() => jsonImportRef.current?.click()}
+                    className="rounded border border-stone-700 bg-stone-950 px-1.5 py-0.5 text-[10px] text-stone-300 hover:border-sky-500 cursor-pointer"
+                  >
+                    {t.importJson}
+                  </button>
+                  <input
+                    ref={jsonImportRef}
+                    type="file"
+                    accept=".json"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleImportProjectJson(f);
+                    }}
+                  />
+                </div>
+              </div>
+              {library.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {library.map((lt) => (
                     <button
                       key={lt.id}
-                      onClick={() => handleAddFromLibrary(lt)}
+                      onClick={() => handleAddToolToPlate(lt)}
                       className="flex items-center gap-1 rounded-md border border-stone-700 bg-stone-950 px-2 py-1 text-[11px] text-stone-300 hover:border-amber-500 hover:text-amber-300 cursor-pointer"
                     >
                       <Plus className="h-3 w-3" />
@@ -904,21 +1328,99 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+              )}
+            </div>
+          </section>
+
+          {/* Card 5: Full Drawer Planner (IKEA Alex / Malm / Custom Spacers!) */}
+          <section className="rounded-xl border border-stone-800 bg-stone-900/70 p-3.5">
+            <button
+              onClick={() => setDrawerOpen((v) => !v)}
+              className="flex w-full items-center justify-between text-xs font-bold uppercase tracking-wider text-stone-300 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Grid3X3 className="h-3.5 w-3.5 text-sky-400" />
+                {t.drawerTitle}
+              </span>
+              {drawerOpen ? <ChevronUp className="h-4 w-4 text-stone-400" /> : <ChevronDown className="h-4 w-4 text-stone-400" />}
+            </button>
+
+            {drawerOpen && (
+              <div className="mt-3 space-y-2.5 text-[11px]">
+                <select
+                  value={drawerPresetId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setDrawerPresetId(id);
+                    const found = DRAWER_PRESETS.find((d) => d.id === id);
+                    if (found && id !== 'custom') {
+                      setDrawerW(found.widthMm);
+                      setDrawerD(found.depthMm);
+                    }
+                  }}
+                  className="w-full rounded-md border border-stone-700 bg-stone-950 px-2 py-1.5 text-stone-200"
+                >
+                  {DRAWER_PRESETS.map((dp) => (
+                    <option key={dp.id} value={dp.id}>
+                      {dp.name} ({dp.widthMm}×{dp.depthMm} mm)
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-stone-400">
+                    {t.drawerWidth}
+                    <input
+                      type="number"
+                      min={84}
+                      max={1500}
+                      value={drawerW}
+                      onChange={(e) => { setDrawerPresetId('custom'); setDrawerW(Number(e.target.value)); }}
+                      className="mt-0.5 w-full rounded border border-stone-700 bg-stone-950 px-2 py-1 font-mono text-stone-100"
+                    />
+                  </label>
+                  <label className="text-stone-400">
+                    {t.drawerDepth}
+                    <input
+                      type="number"
+                      min={84}
+                      max={1500}
+                      value={drawerD}
+                      onChange={(e) => { setDrawerPresetId('custom'); setDrawerD(Number(e.target.value)); }}
+                      className="mt-0.5 w-full rounded border border-stone-700 bg-stone-950 px-2 py-1 font-mono text-stone-100"
+                    />
+                  </label>
+                </div>
+                <div className="flex items-center justify-between rounded-md bg-stone-950/80 border border-stone-800 px-2.5 py-2 font-mono text-[11px]">
+                  <span className="text-amber-300 font-semibold">
+                    {t.drawerCapacity} {drawerGx}×{drawerGy} ({drawerGx * drawerGy}u)
+                  </span>
+                  <span className="text-stone-400">
+                    {t.drawerGap} {drawerGapX.toFixed(0)}×{drawerGapY.toFixed(0)} mm
+                  </span>
+                </div>
+                <button
+                  onClick={handleDrawerSpacersDownload}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {t.dlSpacers}
+                </button>
               </div>
             )}
           </section>
         </aside>
 
-        {/* RIGHT MAIN WORKSPACE — 2D + 3D + Export Bar */}
-        <main className="flex min-h-[580px] flex-col gap-3">
+        {/* RIGHT MAIN WORKSPACE — 2D Photo / 2D Plate Layout / 3D CAD + Export Bar */}
+        <main className="flex min-h-[600px] flex-col gap-3">
           {/* View Tabs + Export Actions */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-800 bg-stone-900/70 px-3 py-2">
-            <div className="flex rounded-lg bg-stone-950 p-0.5 text-xs border border-stone-800">
+            <div className="flex flex-wrap rounded-lg bg-stone-950 p-0.5 text-xs border border-stone-800">
               {(
                 [
-                  ['split', 'Vista Dual 2D + 3D'],
-                  ['2d', 'Solo Contorno 2D'],
-                  ['3d', 'Solo Modelo 3D'],
+                  ['split', t.tabSplit],
+                  ['2d', t.tab2d],
+                  ['layout', t.tabLayout],
+                  ['3d', t.tab3d],
                 ] as const
               ).map(([v, label]) => (
                 <button
@@ -947,60 +1449,79 @@ export default function App() {
                 disabled={!cad}
                 onClick={() => {
                   if (!cad) return;
-                  const useThird =
-                    binCfg.shadowboardInlay &&
-                    binCfg.labelMulticolor &&
-                    binCfg.labelText.trim().length > 0 &&
-                    binCfg.labelColor.toLowerCase() !== binCfg.inlayColor.toLowerCase();
-                  const colorCount =
-                    1 +
-                    (cad.inlayParts.length > 0 ? 1 : 0) +
-                    (cad.labelParts.length > 0 && (cad.inlayParts.length === 0 || useThird) ? 1 : 0);
-                  const suffix = colorCount > 1 ? `_${colorCount}Color` : '';
+                  const suffix = activeColorCount > 1 ? `_${activeColorCount}Color` : '';
                   triggerDownload(
-                    buildMulticolor3mfBlob(cad, `GridSnap_${binCfg.mode}`, useThird),
+                    buildMulticolor3mfBlob(cad, `GridSnap_${binCfg.mode}`, labelUsesThird),
                     `GridSnap_${binCfg.mode}${suffix}.3mf`
                   );
                 }}
                 className="flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40 cursor-pointer"
               >
                 <Layers className="h-3.5 w-3.5" />
-                {(() => {
-                  const hasFloor = binCfg.mode !== 'fit_test_ring' && binCfg.shadowboardInlay;
-                  const hasMultiLbl = binCfg.mode !== 'fit_test_ring' && binCfg.labelMulticolor && binCfg.labelText.trim().length > 0;
-                  const third = hasFloor && hasMultiLbl && binCfg.labelColor.toLowerCase() !== binCfg.inlayColor.toLowerCase();
-                  const n = 1 + (hasFloor ? 1 : 0) + (hasMultiLbl && (!hasFloor || third) ? 1 : 0);
-                  return n > 1 ? `3MF ${n} Colores` : '3MF';
-                })()}
+                {activeColorCount > 1 ? `3MF ${activeColorCount} ${lang === 'es' ? 'Colores' : 'Colors'}` : '3MF'}
               </button>
+              {binCfg.mode === 'gridfinity' && (
+                <button
+                  disabled={!cad}
+                  onClick={handleBaseplateDownload}
+                  className="flex items-center gap-1 rounded-lg border border-stone-700 bg-stone-950 px-2.5 py-1.5 text-xs text-stone-200 hover:border-amber-500/60 disabled:opacity-40 cursor-pointer"
+                  title={lang === 'es' ? 'Generar base Gridfinity exacta para esta caja' : 'Generate exact matching Gridfinity baseplate'}
+                >
+                  <Grid3X3 className="h-3.5 w-3.5 text-amber-400" />
+                  {t.dlBaseplate} {cad?.stats.gridUnits ? `${cad.stats.gridUnits[0]}×${cad.stats.gridUnits[1]}` : ''}
+                </button>
+              )}
               <button
                 disabled={!plateTools.length}
                 onClick={handleQuickFitRingDownload}
                 className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-950 px-2.5 py-1.5 text-xs text-stone-200 hover:border-stone-500 disabled:opacity-40 cursor-pointer"
-                title="Imprime un anillo fino de prueba en 3 min / 2 g antes de gastar filamento en la caja entera"
               >
-                Anillo Prueba (3 min)
+                {t.btnFitRing}
               </button>
               <button
                 disabled={!plateTools.length}
                 onClick={() => triggerDownload(buildSvg1to1Blob(plateTools), 'GridSnap_Cutout_1to1.svg')}
                 className="flex items-center gap-1.5 rounded-lg border border-stone-700 bg-stone-950 px-2.5 py-1.5 text-xs text-stone-200 hover:border-stone-500 disabled:opacity-40 cursor-pointer"
-                title="SVG a escala exacta 1:1 en milímetros para Cricut, corte láser o espuma EVA"
               >
                 <Scissors className="h-3.5 w-3.5 text-sky-400" />
-                SVG 1:1
+                {t.btnSvg}
               </button>
             </div>
           </div>
 
-          {/* Interactive 2D & 3D Canvases */}
+          {/* Interactive 2D / Layout / 3D Canvases */}
           <div
             className={`grid flex-1 gap-3 ${
               activeView === 'split' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
             }`}
           >
-            {(activeView === 'split' || activeView === '2d') && (
-              <div className="min-h-[420px]">
+            {activeView === 'split' && (
+              <div className="min-h-[440px]">
+                {workspace ? (
+                  <ContourEditor2D
+                    workspace={workspace}
+                    tools={scannedTools}
+                    brushMode={brushMode}
+                    brushRadiusMm={brushRadiusMm}
+                    showFingerNotches={binCfg.fingerNotches}
+                    paperScale={paperScale}
+                    lang={lang}
+                    onMaskStrokeEnd={handleMaskStrokeEnd}
+                  />
+                ) : (
+                  <PlateLayoutEditor2D
+                    tools={plateTools}
+                    lang={lang}
+                    gridUnits={cad?.stats.gridUnits}
+                    showFingerNotches={binCfg.fingerNotches}
+                    onChangeTools={setPlateTools}
+                    onAutoPack={handleAutoPack}
+                  />
+                )}
+              </div>
+            )}
+            {activeView === '2d' && (
+              <div className="min-h-[480px]">
                 <ContourEditor2D
                   workspace={workspace}
                   tools={scannedTools}
@@ -1008,24 +1529,98 @@ export default function App() {
                   brushRadiusMm={brushRadiusMm}
                   showFingerNotches={binCfg.fingerNotches}
                   paperScale={paperScale}
+                  lang={lang}
                   onMaskStrokeEnd={handleMaskStrokeEnd}
                 />
               </div>
             )}
+            {activeView === 'layout' && (
+              <div className="min-h-[480px]">
+                <PlateLayoutEditor2D
+                  tools={plateTools}
+                  lang={lang}
+                  gridUnits={cad?.stats.gridUnits}
+                  showFingerNotches={binCfg.fingerNotches}
+                  onChangeTools={setPlateTools}
+                  onAutoPack={handleAutoPack}
+                />
+              </div>
+            )}
             {(activeView === 'split' || activeView === '3d') && (
-              <div className="min-h-[420px]">
+              <div className="min-h-[440px]">
                 <Viewport3D
                   cad={cad}
                   bodyColor={binCfg.bodyColor}
                   inlayColor={binCfg.inlayColor}
                   labelColor={binCfg.labelColor}
                   loading={cadLoading}
+                  lang={lang}
                 />
               </div>
             )}
           </div>
         </main>
       </div>
+
+      {/* Live AR Camera Modal */}
+      {showCameraModal && (
+        <LiveCameraModal
+          lang={lang}
+          onCaptureCanvas={(c) => {
+            setShowCameraModal(false);
+            runCalibrationOnCanvas(c, objectHeightMm, undefined, undefined, true);
+          }}
+          onClose={() => setShowCameraModal(false)}
+        />
+      )}
+
+      {/* Manual 4-Corner Paper Calibration Modal */}
+      {showCornerModal && workspace && (
+        <ManualCornerModal
+          sourceCanvas={workspace.sourceCanvas}
+          initialCorners={workspace.manualCornersPx}
+          lang={lang}
+          onApply={(corners) => {
+            setShowCornerModal(false);
+            runCalibrationOnCanvas(workspace.sourceCanvas, objectHeightMm, undefined, corners, false);
+          }}
+          onClose={() => setShowCornerModal(false)}
+        />
+      )}
+
+      {/* Starter Tool Presets Modal */}
+      {showPresetModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-lg rounded-2xl border border-stone-700 bg-stone-900 p-4 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-stone-100">{t.presetModalTitle}</h3>
+                <p className="text-[11px] text-stone-400">{t.presetModalDesc}</p>
+              </div>
+              <button onClick={() => setShowPresetModal(false)} className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-800 cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {STARTER_PRESETS.map((pr) => (
+                <button
+                  key={pr.id}
+                  onClick={() => {
+                    handleAddToolToPlate(pr.build());
+                    setShowPresetModal(false);
+                  }}
+                  className="flex flex-col items-start rounded-xl border border-stone-800 bg-stone-950/70 p-3 text-left hover:border-amber-500/60 hover:bg-stone-900 cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-stone-100">
+                    {lang === 'es' ? pr.nameEs : pr.nameEn}
+                  </span>
+                  <span className="mt-0.5 font-mono text-[10px] text-amber-400">{pr.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

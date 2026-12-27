@@ -1,5 +1,9 @@
 export type PaperType = 'A4' | 'LETTER';
 export type BinMode = 'gridfinity' | 'flat_tray' | 'fit_test_ring';
+export type BgMode = 'auto' | 'light' | 'dark';
+export type ContourSnapMode = 'free' | 'smooth' | 'rect' | 'circle' | 'capsule';
+export type LabelPosition = 'front_rim' | 'back_rim' | 'inside_cavity';
+export type Lang = 'es' | 'en';
 
 export interface Point2D {
   x: number;
@@ -28,7 +32,7 @@ export const SHEETS: Record<PaperType, SheetSpec> = {
 export interface CameraPose {
   camX: number;
   camY: number;
-  camZ: number; // height above paper in mm
+  camZ: number; // height above paper in mm (nominal before paperScale)
   tiltDeg: number;
   focalPx: number;
   mode: 'aruco' | 'manual_corners';
@@ -39,18 +43,27 @@ export interface CameraPose {
 export interface ToolTrace {
   id: string;
   name: string;
-  /** Raw polygon on Z=0 plane in exact sheet mm coordinates (for 1:1 photo overlay) */
+  /** Raw polygon on Z=0 plane in exact nominal sheet mm coordinates (for 1:1 photo overlay) */
   rawSheetPolygonMm: Point2D[];
-  /** Parallax-corrected polygon in exact sheet mm coordinates (for 1:1 photo overlay) */
+  /** Parallax-corrected polygon in exact nominal sheet mm coordinates (for 1:1 photo overlay) */
   correctedSheetPolygonMm: Point2D[];
-  /** Parallax-corrected polygon centered around (0,0) in CAD XY coords (Y+ up) */
+  /** Unprocessed centered mm polygon before smoothing/primitive snap */
+  basePolygonMm?: Point2D[];
+  /** Final centered polygon in CAD XY coords (Y+ up) after smoothing/snap */
   polygonMm: Point2D[];
-  /** Centroid of corrected polygon in sheet mm coordinates */
+  /** Centroid of corrected polygon in nominal sheet mm coordinates */
   sheetCentroidMm: Point2D;
-  /** Offset & rotation inside the multi-tool bin layout */
+  /** Offset & free rotation inside the multi-tool bin layout */
   offsetX: number;
   offsetY: number;
   rotationDeg: number;
+  mirrorX?: boolean;
+  /** Optional per-tool cavity depth override (falls back to binCfg.cavityDepthMm) */
+  customDepthMm?: number | null;
+  /** Optional per-tool label (shown inside cavity or when labeling individual tools) */
+  toolLabel?: string;
+  /** Contour refinement mode */
+  contourMode?: ContourSnapMode;
   objectHeightMm: number;
   parallaxRatio: number; // 1.0 = flat top prism, 0.5 = cylindrical handle
   maxParallaxShiftMm: number;
@@ -70,11 +83,13 @@ export interface BinConfig {
   trayMarginMm: number;
   cavityDepthMm: number;
   clearanceMm: number;
+  chamferMm: number; // Top entry chamfer (0..2.4 mm)
   floorMinMm: number;
   magnets: boolean;
   screws: boolean;
   stackingLip: boolean;
   fingerNotches: boolean;
+  bonusPocket: boolean; // Auto-hollow unused deck space into a spare parts pocket (saves PLA!)
   shadowboardInlay: boolean;
   inlayThicknessMm: number;
   bodyColor: string;
@@ -84,6 +99,7 @@ export interface BinConfig {
   labelText: string;
   labelSizeMm: number;
   labelStyle: 'flush' | 'raised';
+  labelPosition: LabelPosition;
   labelMulticolor: boolean;
   labelColor: string;
 }
@@ -95,9 +111,12 @@ export interface BuiltModelStats {
   volumeCm3: number;
   estGramsPla: number;
   estMinutes: number;
+  estCostEur: number;
+  filamentSwaps: number;
   fitsBed: boolean;
   splitPartsCount: number;
   triangleCount: number;
+  bonusPocketActive?: boolean;
 }
 
 export interface MeshGeometryData {
@@ -111,3 +130,18 @@ export interface BuiltCadResult {
   labelParts: MeshGeometryData[];
   stats: BuiltModelStats;
 }
+
+export interface DrawerPreset {
+  id: string;
+  name: string;
+  widthMm: number;
+  depthMm: number;
+}
+
+export const DRAWER_PRESETS: DrawerPreset[] = [
+  { id: 'ikea_alex_narrow', name: 'IKEA Alex (estándar 36 cm)', widthMm: 292, depthMm: 520 },
+  { id: 'ikea_alex_wide', name: 'IKEA Alex (ancho 67 cm)', widthMm: 600, depthMm: 425 },
+  { id: 'ikea_malm', name: 'IKEA Malm (cajón 80 cm)', widthMm: 720, depthMm: 410 },
+  { id: 'tool_cart', name: 'Carro taller (estándar)', widthMm: 560, depthMm: 400 },
+  { id: 'custom', name: 'Personalizado', widthMm: 350, depthMm: 420 },
+];
