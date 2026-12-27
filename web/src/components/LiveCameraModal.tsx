@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Smartphone, X } from 'lucide-react';
-import { detectArucoMarkers } from '../lib/aruco';
-import { Lang } from '../lib/types';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Camera, CheckCircle2, Smartphone, Sparkles, X } from 'lucide-react';
+import { DetectedMarker, detectArucoMarkers } from '../lib/aruco';
+import { Lang, Point2D } from '../lib/types';
 import { STRINGS } from '../lib/i18n';
 
 interface Props {
@@ -11,14 +11,148 @@ interface Props {
   onClose: () => void;
 }
 
+const REQUIRED_STABLE_FRAMES = 4; // ~0.95s steady lock before auto-shutter!
+
+function markerCenter(m: DetectedMarker): Point2D {
+  return {
+    x: (m.corners[0].x + m.corners[1].x + m.corners[2].x + m.corners[3].x) / 4,
+    y: (m.corners[0].y + m.corners[1].y + m.corners[2].y + m.corners[3].y) / 4,
+  };
+}
+
+/**
+ * Validates that all 4 ArUco markers (0,1,2,3) form a clean, unclipped, reasonably square
+ * overhead quad so auto-capture only fires when the sheet is genuinely well framed.
+ */
+function validateFourMarkersGeometry(
+  found: DetectedMarker[],
+  w: number,
+  h: number
+): { valid: boolean; ordered?: [DetectedMarker, DetectedMarker, DetectedMarker, DetectedMarker]; centers?: Point2D[]; hintEs?: string; hintEn?: string } {
+  if (found.length < 4) {
+    return {
+      valid: false,
+      hintEs: `Enfoca los 4 cuadrados negros (${found.length}/4)`,
+      hintEn: `Frame all 4 corner markers (${found.length}/4)`,
+    };
+  }
+  const byId = new Map<number, DetectedMarker>();
+  for (const m of found) byId.set(m.id, m);
+  const m0 = byId.get(0), m1 = byId.get(1), m2 = byId.get(2), m3 = byId.get(3);
+  if (!m0 || !m1 || !m2 || !m3) {
+    return {
+      valid: false,
+      hintEs: 'Faltan marcadores distintos (0, 1, 2, 3)',
+      hintEn: 'Waiting for all 4 distinct markers',
+    };
+  }
+
+  const ordered: [DetectedMarker, DetectedMarker, DetectedMarker, DetectedMarker] = [m0, m1, m2, m3];
+  const centers = ordered.map(markerCenter);
+
+  // 1. Safe border margin check (markers not cut off at frame edge)
+  const padX = w * 0.015;
+  const padY = h * 0.015;
+  for (const m of ordered) {
+    for (const pt of m.corners) {
+      if (pt.x < padX || pt.x > w - padX || pt.y < padY || pt.y > h - padY) {
+        return {
+          valid: false,
+          ordered,
+          centers,
+          hintEs: 'Aléjate un poco: un cuadrado toca el borde',
+          hintEn: 'Move back slightly: a marker is near the edge',
+        };
+      }
+    }
+  }
+
+  // 2. Convexity check (all 4 cross products must share the same sign)
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = centers[i];
+    const b = centers[(i + 1) % 4];
+    const c = centers[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cross) < 10) return { valid: false, ordered, centers };
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return { valid: false, ordered, centers };
+  }
+
+  // 3. Reasonable scale & overhead perspective ratio check (not tiny, not extreme side angle)
+  const topLen = Math.hypot(centers[1].x - centers[0].x, centers[1].y - centers[0].y);
+  const botLen = Math.hypot(centers[2].x - centers[3].x, centers[2].y - centers[3].y);
+  const leftLen = Math.hypot(centers[3].x - centers[0].x, centers[3].y - centers[0].y);
+  const rightLen = Math.hypot(centers[2].x - centers[1].x, centers[2].y - centers[1].y);
+
+  const minSpan = Math.min(w, h) * 0.28;
+  if (Math.min(topLen, botLen, leftLen, rightLen) < minSpan) {
+    return {
+      valid: false,
+      ordered,
+      centers,
+      hintEs: 'Acerca un poco más el móvil a la hoja',
+      hintEn: 'Move phone slightly closer to the sheet',
+    };
+  }
+
+  const ratioTB = topLen / Math.max(1, botLen);
+  const ratioLR = leftLen / Math.max(1, rightLen);
+  if (ratioTB < 0.72 || ratioTB > 1.38 || ratioLR < 0.72 || ratioLR > 1.38) {
+    return {
+      valid: false,
+      ordered,
+      centers,
+      hintEs: 'Coloca el móvil más paralelo a la hoja',
+      hintEn: 'Hold phone more parallel to the sheet',
+    };
+  }
+
+  return { valid: true, ordered, centers };
+}
+
 export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose }: Props) {
   const t = STRINGS[lang];
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const nativeCamRef = useRef<HTMLInputElement>(null);
+
   const [err, setErr] = useState('');
+  const [autoCapture, setAutoCapture] = useState(true);
   const [markersFound, setMarkersFound] = useState(0);
+  const [stableCount, setStableCount] = useState(0);
+  const [guideHint, setGuideHint] = useState('');
+  const [flashActive, setFlashActive] = useState(false);
   const [tilt, setTilt] = useState<{ beta: number; gamma: number } | null>(null);
+
+  const autoCaptureRef = useRef(autoCapture);
+  autoCaptureRef.current = autoCapture;
+  const tiltRef = useRef<{ beta: number; gamma: number } | null>(null);
+  tiltRef.current = tilt;
+  const capturedRef = useRef(false);
+  const prevCentersRef = useRef<Point2D[] | null>(null);
+  const stableRef = useRef(0);
+
+  const triggerCapture = useCallback(() => {
+    if (capturedRef.current) return;
+    const v = videoRef.current;
+    if (!v || v.videoWidth < 50) return;
+    capturedRef.current = true;
+    try {
+      navigator.vibrate?.(45);
+    } catch {
+      // ignore
+    }
+    setFlashActive(true);
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
+    window.setTimeout(() => {
+      onCaptureCanvas(c);
+    }, 140);
+  }, [onCaptureCanvas]);
 
   useEffect(() => {
     let stream: MediaStream | null = null;
@@ -34,33 +168,108 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-        // Live ArUco preview probe every 400 ms on scaled frame
+
+        // Live ArUco + stability probe every 240 ms
         const probe = document.createElement('canvas');
         const pctx = probe.getContext('2d')!;
         timer = window.setInterval(() => {
+          if (capturedRef.current) return;
           const v = videoRef.current;
           const ov = overlayRef.current;
           if (!v || !ov || v.videoWidth < 100) return;
-          const s = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+
+          const s = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
           probe.width = Math.round(v.videoWidth * s);
           probe.height = Math.round(v.videoHeight * s);
           pctx.drawImage(v, 0, 0, probe.width, probe.height);
           const found = detectArucoMarkers(pctx.getImageData(0, 0, probe.width, probe.height));
           setMarkersFound(found.length);
 
+          const check = validateFourMarkersGeometry(found, probe.width, probe.height);
+
+          // Draw live AR overlay
           ov.width = probe.width;
           ov.height = probe.height;
           const octx = ov.getContext('2d')!;
           octx.clearRect(0, 0, ov.width, ov.height);
-          octx.strokeStyle = '#10b981';
+
+          // Draw outer sheet quad when all 4 markers are visible
+          if (check.ordered) {
+            const [m0, m1, m2, m3] = check.ordered;
+            octx.save();
+            octx.beginPath();
+            octx.moveTo(m0.corners[0].x, m0.corners[0].y);
+            octx.lineTo(m1.corners[1].x, m1.corners[1].y);
+            octx.lineTo(m2.corners[2].x, m2.corners[2].y);
+            octx.lineTo(m3.corners[3].x, m3.corners[3].y);
+            octx.closePath();
+            octx.fillStyle = check.valid ? 'rgba(16, 185, 129, 0.10)' : 'rgba(245, 158, 11, 0.08)';
+            octx.fill();
+            octx.strokeStyle = check.valid ? '#10b981' : '#f59e0b';
+            octx.lineWidth = 3;
+            octx.stroke();
+            octx.restore();
+          }
+
+          // Draw each detected ArUco square
           octx.lineWidth = 3;
           for (const mk of found) {
+            octx.strokeStyle = check.valid ? '#34d399' : '#f59e0b';
             octx.beginPath();
             mk.corners.forEach((c, idx) => (idx === 0 ? octx.moveTo(c.x, c.y) : octx.lineTo(c.x, c.y)));
             octx.closePath();
             octx.stroke();
           }
-        }, 420);
+
+          // Check gyro tilt + motion stability for Auto-Capture
+          const curTilt = tiltRef.current ? Math.hypot(tiltRef.current.beta, tiltRef.current.gamma) : null;
+          const tiltOk = curTilt === null || curTilt <= 8.5;
+
+          if (check.valid && check.centers) {
+            if (!tiltOk) {
+              stableRef.current = 0;
+              setStableCount(0);
+              setGuideHint(lang === 'es' ? 'Nivela un poco más el móvil' : 'Hold phone slightly flatter');
+              prevCentersRef.current = check.centers;
+              return;
+            }
+            const prev = prevCentersRef.current;
+            let steady = false;
+            if (prev && prev.length === 4) {
+              const maxDrift = Math.max(
+                ...check.centers.map((c, i) => Math.hypot(c.x - prev[i].x, c.y - prev[i].y))
+              );
+              steady = maxDrift <= 10.5;
+            }
+            prevCentersRef.current = check.centers;
+
+            if (steady) {
+              stableRef.current += 1;
+              setStableCount(stableRef.current);
+              if (autoCaptureRef.current) {
+                setGuideHint(
+                  lang === 'es'
+                    ? `¡4/4 encuadrados! Mantén quieto (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
+                    : `4/4 locked! Hold steady (${Math.min(100, Math.round((stableRef.current / REQUIRED_STABLE_FRAMES) * 100))}%)`
+                );
+                if (stableRef.current >= REQUIRED_STABLE_FRAMES) {
+                  triggerCapture();
+                }
+              } else {
+                setGuideHint(lang === 'es' ? '¡4/4 listos! Pulsa Capturar' : '4/4 ready! Tap Capture');
+              }
+            } else {
+              stableRef.current = 1;
+              setStableCount(1);
+              setGuideHint(lang === 'es' ? 'Quieto un segundo...' : 'Hold still...');
+            }
+          } else {
+            stableRef.current = 0;
+            prevCentersRef.current = null;
+            setStableCount(0);
+            setGuideHint(lang === 'es' ? (check.hintEs ?? '') : (check.hintEn ?? ''));
+          }
+        }, 240);
       } catch {
         setErr(t.camStartErr);
       }
@@ -79,32 +288,34 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
       window.removeEventListener('deviceorientation', onOrient);
       stream?.getTracks().forEach((tr) => tr.stop());
     };
-  }, [t.camStartErr]);
+  }, [lang, t.camStartErr, triggerCapture]);
 
   const tiltDeg = tilt ? Math.hypot(tilt.beta, tilt.gamma) : null;
-  const isLevel = tiltDeg === null || tiltDeg <= 4.0;
-
-  const handleSnap = () => {
-    const v = videoRef.current;
-    if (!v || v.videoWidth < 50) return;
-    const c = document.createElement('canvas');
-    c.width = v.videoWidth;
-    c.height = v.videoHeight;
-    c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
-    onCaptureCanvas(c);
-  };
+  const isLevel = tiltDeg === null || tiltDeg <= 6.0;
+  const lockPct = Math.min(100, Math.round((stableCount / REQUIRED_STABLE_FRAMES) * 100));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-xs">
-      <div className="flex w-full max-w-2xl flex-col gap-3 rounded-2xl border border-stone-700 bg-stone-900 p-4 shadow-2xl">
-        <div className="flex items-center justify-between">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-4 backdrop-blur-xs">
+      <div className="flex w-full max-w-2xl flex-col gap-3 rounded-2xl border border-stone-700 bg-stone-900 p-3.5 sm:p-4 shadow-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-2 text-sm font-bold text-stone-100">
             <Camera className="h-4 w-4 text-amber-400" />
             {t.camTitle}
           </h3>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-800 cursor-pointer">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <label className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1 text-[11px] font-medium text-emerald-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoCapture}
+                onChange={(e) => setAutoCapture(e.target.checked)}
+              />
+              <Sparkles className="h-3 w-3 text-emerald-400" />
+              <span>{lang === 'es' ? 'Auto-disparo (4/4)' : 'Auto-shoot (4/4)'}</span>
+            </label>
+            <button onClick={onClose} className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-800 cursor-pointer">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {err ? (
@@ -114,12 +325,17 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             <video ref={videoRef} playsInline muted className="max-h-[60vh] w-full object-contain" />
             <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full object-contain" />
 
+            {/* White shutter blink on auto-capture */}
+            {flashActive && <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />}
+
             {/* Live HUD Badges */}
             <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-2 text-[11px] font-mono">
               <span
                 className={`flex items-center gap-1 rounded-md px-2 py-1 border ${
-                  markersFound >= 3
-                    ? 'bg-emerald-950/90 border-emerald-500/70 text-emerald-200'
+                  markersFound === 4
+                    ? 'bg-emerald-950/90 border-emerald-400 text-emerald-200 font-semibold'
+                    : markersFound >= 3
+                    ? 'bg-amber-950/90 border-amber-500/70 text-amber-200'
                     : 'bg-stone-950/85 border-stone-700 text-stone-300'
                 }`}
               >
@@ -142,11 +358,28 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             {/* Center spirit level ring */}
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
               <div
-                className={`h-14 w-14 rounded-full border-2 ${
-                  isLevel ? 'border-emerald-400/70' : 'border-amber-400/60'
+                className={`h-14 w-14 rounded-full border-2 transition-colors ${
+                  stableCount >= 2 ? 'border-emerald-400 scale-105' : isLevel ? 'border-emerald-400/60' : 'border-amber-400/60'
                 }`}
               />
             </div>
+
+            {/* Bottom Live Auto-Capture Guidance + Progress Bar */}
+            {guideHint && (
+              <div className="pointer-events-none absolute bottom-3 left-1/2 w-[90%] max-w-sm -translate-x-1/2 rounded-xl border border-stone-700/80 bg-stone-950/90 px-3 py-2 text-center shadow-xl">
+                <div className={`text-xs font-medium ${stableCount >= 2 ? 'text-emerald-300' : 'text-stone-200'}`}>
+                  {guideHint}
+                </div>
+                {autoCapture && stableCount > 0 && (
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-stone-800">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-200"
+                      style={{ width: `${lockPct}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -182,7 +415,7 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             </button>
             {!err && (
               <button
-                onClick={handleSnap}
+                onClick={triggerCapture}
                 className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer"
               >
                 <Camera className="h-4 w-4" />
