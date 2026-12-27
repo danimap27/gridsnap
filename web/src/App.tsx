@@ -125,7 +125,7 @@ export default function App() {
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
   const [shadowRejection, setShadowRejection] = useState<number>(65);
-  const [edgeAssist, setEdgeAssist] = useState<boolean>(true);
+  const [edgeAssist, setEdgeAssist] = useState<boolean>(false);
   const [threshold, setThreshold] = useState<number>(58);
   const [objectHeightMm, setObjectHeightMm] = useState<number>(12);
   const [parallaxRatio, setParallaxRatio] = useState<number>(1.0);

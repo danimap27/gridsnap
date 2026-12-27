@@ -802,9 +802,36 @@ function buildScoreMap(
     }
   }
 
-  // Fuse Canny-style Sharp-Edge Closure into scoreMap so white & pastel objects (like a white Anker charger or rose-gold mouse)
-  // are captured automatically alongside colored/dark tools, without adding soft cast shadows!
-  if (edgeAssist) {
+  const defaultThreshold = Math.max(44, Math.min(72, bestT));
+
+  // Auto-detect white / pastel tools (like a white Anker charger or pastel rose-gold mouse on white paper):
+  // If user forced edgeAssist ON, OR if the color/darkness mask is empty (< 300 mm²) or just a thin hollow rim
+  // (solidity < 0.32), automatically fuse Scale-Invariant Sharp-Edge Closure!
+  // Solid colored/dark tools (clothespins, wrenches, drivers) stay on the pure Planckian anti-shadow mask with 0 shadow bleed.
+  let shouldRunEdges = edgeAssist;
+  if (!shouldRunEdges && resolvedBgMode === 'light') {
+    let fgPx = 0, minX = W, maxX = -1, minY = H, maxY = -1;
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        if (scoreMap[row + x] >= defaultThreshold) {
+          fgPx++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    const areaMm2 = fgPx / (pxPerMm * pxPerMm);
+    const bboxPx = maxX > minX && maxY > minY ? (maxX - minX + 1) * (maxY - minY + 1) : 1;
+    const fillRatio = fgPx / bboxPx;
+    if (areaMm2 < 300 || (areaMm2 < 1200 && fillRatio < 0.28)) {
+      shouldRunEdges = true;
+    }
+  }
+
+  if (shouldRunEdges) {
     const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection);
     for (let i = 0; i < W * H; i++) {
       if (edgeMask[i] && scoreMap[i] < 135) {
@@ -815,7 +842,7 @@ function buildScoreMap(
 
   return {
     scoreMap,
-    defaultThreshold: Math.max(44, Math.min(72, bestT)),
+    defaultThreshold,
     resolvedBgMode,
     bgStats: { meanL, mx, my, slopeX, slopeY, bgR, bgG, bgB },
   };
@@ -1004,7 +1031,7 @@ export function calibrateAndRectifyPhoto(
   pxPerMm = 4.5,
   bgMode: BgMode = 'auto',
   shadowRejection = 65,
-  edgeAssist = true
+  edgeAssist = false
 ): RectifiedWorkspace {
   const ctx = sourceCanvas.getContext('2d')!;
   const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
