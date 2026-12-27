@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+/out/
+.tmp_dl/
+*.log
+.DS_Store

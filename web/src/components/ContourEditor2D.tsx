@@ -1,0 +1,204 @@
+import { useEffect, useRef, useState } from 'react';
+import { ToolTrace } from '../lib/types';
+import { RectifiedWorkspace } from '../lib/vision';
+
+interface Props {
+  workspace: RectifiedWorkspace | null;
+  tools: ToolTrace[];
+  brushMode: 'none' | 'add' | 'erase';
+  brushRadiusMm: number;
+  showFingerNotches: boolean;
+  paperScale?: number;
+  onMaskStrokeEnd: () => void;
+}
+
+export function ContourEditor2D({
+  workspace,
+  tools,
+  brushMode,
+  brushRadiusMm,
+  showFingerNotches,
+  paperScale = 1.0,
+  onMaskStrokeEnd,
+}: Props) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [drawing, setDrawing] = useState(false);
+
+  const redraw = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !workspace) return;
+    const { roiData, mask, pxPerMm, roiOffsetMm } = workspace;
+    const W = roiData.width;
+    const H = roiData.height;
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W;
+      canvas.height = H;
+    }
+    const ctx = canvas.getContext('2d')!;
+    // Draw rectified workspace photo
+    ctx.putImageData(roiData, 0, 0);
+
+    // Subtle 10mm reference grid overlay (visual only, never affects CV!)
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.08)';
+    ctx.lineWidth = 1;
+    const step = 10 * pxPerMm;
+    ctx.beginPath();
+    for (let x = step; x < W; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+    for (let y = step; y < H; y += step) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    ctx.stroke();
+
+    // Semi-transparent mask highlight
+    const ov = ctx.createImageData(W, H);
+    for (let i = 0; i < W * H; i++) {
+      if (mask[i]) {
+        ov.data[i * 4] = 245;
+        ov.data[i * 4 + 1] = 158;
+        ov.data[i * 4 + 2] = 11;
+        ov.data[i * 4 + 3] = 75;
+      }
+    }
+    const tmp = document.createElement('canvas');
+    tmp.width = W; tmp.height = H;
+    tmp.getContext('2d')!.putImageData(ov, 0, 0);
+    ctx.drawImage(tmp, 0, 0);
+
+    // Overlay RAW (dashed red) vs PARALLAX-CORRECTED (solid amber) contours + finger scoops (cyan)
+    for (const tool of tools) {
+      const sheetToPx = (pt: { x: number; y: number }) => ({
+        x: (pt.x - roiOffsetMm.x) * pxPerMm,
+        y: (pt.y - roiOffsetMm.y) * pxPerMm,
+      });
+      const s = Math.max(0.5, Math.min(1.5, paperScale));
+      const centeredToPx = (pt: { x: number; y: number }) => ({
+        x: (tool.sheetCentroidMm.x + pt.x / s - roiOffsetMm.x) * pxPerMm,
+        y: (tool.sheetCentroidMm.y - pt.y / s - roiOffsetMm.y) * pxPerMm,
+      });
+
+      // Raw uncorrected 2D outline (dashed crimson) — hugs exact Z=0 silhouette in rectified photo!
+      if (tool.maxParallaxShiftMm > 0.25 && tool.rawSheetPolygonMm.length > 2) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.9)';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        tool.rawSheetPolygonMm.forEach((p, idx) => {
+          const q = sheetToPx(p);
+          if (idx === 0) ctx.moveTo(q.x, q.y);
+          else ctx.lineTo(q.x, q.y);
+        });
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Parallax-corrected final outline (crisp solid amber)
+      if (tool.correctedSheetPolygonMm.length > 2) {
+        ctx.save();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        tool.correctedSheetPolygonMm.forEach((p, idx) => {
+          const q = sheetToPx(p);
+          if (idx === 0) ctx.moveTo(q.x, q.y);
+          else ctx.lineTo(q.x, q.y);
+        });
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Auto PCA finger scoops
+      if (showFingerNotches) {
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.lineWidth = 1.8;
+        for (const n of tool.fingerNotches) {
+          const q = centeredToPx({ x: n.x, y: n.y });
+          ctx.beginPath();
+          ctx.arc(q.x, q.y, (n.radius / s) * pxPerMm, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+  };
+
+  useEffect(() => {
+    redraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace, tools, showFingerNotches, paperScale]);
+
+  const paintAt = (clientX: number, clientY: number) => {
+    if (!workspace || brushMode === 'none' || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const x = Math.round(((clientX - rect.left) / rect.width) * workspace.roiData.width);
+    const y = Math.round(((clientY - rect.top) / rect.height) * workspace.roiData.height);
+    const r = Math.max(2, Math.round(brushRadiusMm * workspace.pxPerMm));
+    const W = workspace.roiData.width;
+    const H = workspace.roiData.height;
+    const val = brushMode === 'add' ? 1 : 0;
+    for (let dy = -r; dy <= r; dy++) {
+      const yy = y + dy;
+      if (yy < 1 || yy >= H - 1) continue;
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx * dx + dy * dy > r * r) continue;
+        const xx = x + dx;
+        if (xx < 1 || xx >= W - 1) continue;
+        workspace.mask[yy * W + xx] = val;
+      }
+    }
+    redraw();
+  };
+
+  if (!workspace) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center rounded-xl border border-dashed border-stone-700 bg-stone-900/50 p-6 text-center text-stone-400">
+        <p className="text-sm font-medium text-stone-200">Sin foto calibrada todavía</p>
+        <p className="mt-1 max-w-xs text-xs text-stone-400">
+          Sube una foto sobre la plantilla ArUco A4 (o pulsa «Probar Demo 3D») para ver la rectificación y la corrección de paralaje en vivo.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-xl border border-stone-800 bg-stone-950 p-2">
+      <canvas
+        ref={canvasRef}
+        className={`max-h-full max-w-full rounded object-contain shadow-lg ${
+          brushMode !== 'none' ? 'cursor-crosshair' : 'cursor-default'
+        }`}
+        onPointerDown={(e) => {
+          if (brushMode === 'none') return;
+          setDrawing(true);
+          e.currentTarget.setPointerCapture(e.pointerId);
+          paintAt(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (drawing) paintAt(e.clientX, e.clientY);
+        }}
+        onPointerUp={() => {
+          if (drawing) {
+            setDrawing(false);
+            onMaskStrokeEnd();
+          }
+        }}
+      />
+      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-2 text-[11px] font-mono">
+        <span className="rounded bg-stone-950/85 px-2 py-0.5 text-amber-300 border border-amber-500/40">
+          ▬ Contorno corregido
+        </span>
+        <span className="rounded bg-stone-950/85 px-2 py-0.5 text-red-400 border border-red-500/40">
+          --- 2D sin paralaje
+        </span>
+        {showFingerNotches && (
+          <span className="rounded bg-stone-950/85 px-2 py-0.5 text-sky-300 border border-sky-500/40">
+            ◯ Rebajes dedos (auto)
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
