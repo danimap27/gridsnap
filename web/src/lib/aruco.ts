@@ -214,36 +214,97 @@ function polygonArea(pts: Point2D[]): number {
   return sum / 2;
 }
 
+// Reusable typed-array scratch pool so 10 Hz live AR camera probing creates ZERO MB/frame of GC churn.
+let _poolPx = 0;
+let _poolInteg = 0;
+let _gray = new Uint8Array(0);
+let _integ = new Float64Array(0);
+let _bin = new Uint8Array(0);
+let _visited = new Uint8Array(0);
+let _queueX = new Int32Array(0);
+let _queueY = new Int32Array(0);
+let _borderX = new Int32Array(0);
+let _borderY = new Int32Array(0);
+
+function ensureArucoBuffers(sw: number, sh: number) {
+  const n = sw * sh;
+  const ni = (sw + 1) * (sh + 1);
+  if (n > _poolPx) {
+    _poolPx = n;
+    _gray = new Uint8Array(n);
+    _bin = new Uint8Array(n);
+    _visited = new Uint8Array(n);
+    _queueX = new Int32Array(n);
+    _queueY = new Int32Array(n);
+    _borderX = new Int32Array(n);
+    _borderY = new Int32Array(n);
+  }
+  if (ni > _poolInteg) {
+    _poolInteg = ni;
+    _integ = new Float64Array(ni);
+  }
+}
+
+export interface ArucoDetectOptions {
+  maxDim?: number;
+  /** Live camera preview mode: exits immediately as soon as all 4 markers are found & trims worst-case passes. */
+  liveFast?: boolean;
+}
+
 /**
- * Pure TypeScript Multi-Scale ArUco DICT_4X4_50 detector (IDs 0..3) — runs in <45ms with zero WASM!
+ * Pure TypeScript Multi-Scale ArUco DICT_4X4_50 detector (IDs 0..3) — zero WASM, zero per-pixel heap allocs!
  * Uses multiple adaptive window sizes (matching OpenCV's multi-scale strategy) so both distant small markers
  * and close-up large markers on real handheld phone photos are always detected 4/4 cleanly.
  */
-export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
+export function detectArucoMarkers(imageData: ImageData, opts: ArucoDetectOptions = {}): DetectedMarker[] {
   const { width: W, height: H, data } = imageData;
-  // Work at max 1500px so even smaller distant ArUco markers on cluttered desks stay crisp!
-  const scale = Math.min(1, 1500 / Math.max(W, H));
+  const maxDim = opts.maxDim ?? 1500;
+  const liveFast = opts.liveFast ?? false;
+  const scale = Math.min(1, maxDim / Math.max(W, H));
   const sw = Math.max(64, Math.round(W * scale));
   const sh = Math.max(64, Math.round(H * scale));
   const minDim = Math.min(sw, sh);
+  const totalPx = sw * sh;
 
-  const gray = new Uint8Array(sw * sh);
-  for (let y = 0; y < sh; y++) {
-    const sy = Math.min(H - 1, Math.round(y / scale));
-    for (let x = 0; x < sw; x++) {
-      const sx = Math.min(W - 1, Math.round(x / scale));
-      const idx = (sy * W + sx) * 4;
-      gray[y * sw + x] = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+  ensureArucoBuffers(sw, sh);
+  const gray = _gray;
+  const integ = _integ;
+  const bin = _bin;
+  const visited = _visited;
+  const queueX = _queueX;
+  const queueY = _queueY;
+  const borderX = _borderX;
+  const borderY = _borderY;
+
+  if (scale === 1) {
+    for (let i = 0, p = 0; i < totalPx; i++, p += 4) {
+      gray[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+    }
+  } else {
+    const invScale = 1 / scale;
+    for (let y = 0; y < sh; y++) {
+      const sy = Math.min(H - 1, Math.round(y * invScale)) * W;
+      const rowOff = y * sw;
+      for (let x = 0; x < sw; x++) {
+        const sx = Math.min(W - 1, Math.round(x * invScale));
+        const idx = (sy + sx) << 2;
+        gray[rowOff + x] = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+      }
     }
   }
 
   // Integral image for O(1) multi-scale local adaptive thresholding
-  const integ = new Float64Array((sw + 1) * (sh + 1));
+  const sw1 = sw + 1;
+  integ.fill(0, 0, sw1);
   for (let y = 0; y < sh; y++) {
     let rowSum = 0;
+    const gOff = y * sw;
+    const prevRow = y * sw1;
+    const curRow = (y + 1) * sw1;
+    integ[curRow] = 0;
     for (let x = 0; x < sw; x++) {
-      rowSum += gray[y * sw + x];
-      integ[(y + 1) * (sw + 1) + (x + 1)] = integ[y * (sw + 1) + (x + 1)] + rowSum;
+      rowSum += gray[gOff + x];
+      integ[curRow + x + 1] = integ[prevRow + x + 1] + rowSum;
     }
   }
 
@@ -251,52 +312,56 @@ export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
   const maxMarkerPx = Math.round(minDim * 0.34);
   const foundMap = new Map<number, { marker: DetectedMarker; score: number }>();
 
-  const bin = new Uint8Array(sw * sh);
-  const visited = new Uint8Array(sw * sh);
-  const queueX = new Int32Array(sw * sh);
-  const queueY = new Int32Array(sw * sh);
-
   // Multi-scale passes: medium window first (typical handheld phone photo), then large, small, and fine low-contrast!
-  const passes: [number, number][] = [
-    [Math.max(25, Math.round(minDim * 0.09) | 1), 9],
-    [Math.max(51, Math.round(minDim * 0.17) | 1), 9],
-    [Math.max(13, Math.round(minDim * 0.038) | 1), 8],
-    [Math.max(11, Math.round(minDim * 0.024) | 1), 6],
-  ];
+  const passes: [number, number][] = liveFast
+    ? [
+        [Math.max(25, Math.round(minDim * 0.09) | 1), 9],
+        [Math.max(51, Math.round(minDim * 0.17) | 1), 9],
+        [Math.max(13, Math.round(minDim * 0.038) | 1), 8],
+      ]
+    : [
+        [Math.max(25, Math.round(minDim * 0.09) | 1), 9],
+        [Math.max(51, Math.round(minDim * 0.17) | 1), 9],
+        [Math.max(13, Math.round(minDim * 0.038) | 1), 8],
+        [Math.max(11, Math.round(minDim * 0.024) | 1), 6],
+      ];
 
   for (const [win, offsetC] of passes) {
     if (foundMap.size === 4) break;
     const half = win >> 1;
     for (let y = 0; y < sh; y++) {
-      const y0 = Math.max(0, y - half);
-      const y1 = Math.min(sh - 1, y + half);
-      const rowA = (y1 + 1) * (sw + 1);
-      const rowB = y0 * (sw + 1);
+      const y0 = y > half ? y - half : 0;
+      const y1 = y + half < sh ? y + half : sh - 1;
+      const hSpan = y1 - y0 + 1;
+      const rowA = (y1 + 1) * sw1;
+      const rowB = y0 * sw1;
+      const gRow = y * sw;
       for (let x = 0; x < sw; x++) {
-        const x0 = Math.max(0, x - half);
-        const x1 = Math.min(sw - 1, x + half);
-        const area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        const sum = integ[rowA + (x1 + 1)] - integ[rowB + (x1 + 1)] - integ[rowA + x0] + integ[rowB + x0];
-        bin[y * sw + x] = gray[y * sw + x] < sum / area - offsetC ? 1 : 0;
+        const x0 = x > half ? x - half : 0;
+        const x1 = x + half < sw ? x + half : sw - 1;
+        const area = (x1 - x0 + 1) * hSpan;
+        const sum = integ[rowA + x1 + 1] - integ[rowB + x1 + 1] - integ[rowA + x0] + integ[rowB + x0];
+        bin[gRow + x] = gray[gRow + x] * area < sum - offsetC * area ? 1 : 0;
       }
     }
 
-    visited.fill(0);
-    for (let sy = 1; sy < sh - 1; sy++) {
+    visited.fill(0, 0, totalPx);
+    let donePass = false;
+    for (let sy = 1; sy < sh - 1 && !donePass; sy++) {
+      const syOff = sy * sw;
       for (let sx = 1; sx < sw - 1; sx++) {
-        const p0 = sy * sw + sx;
+        const p0 = syOff + sx;
         if (bin[p0] === 0 || visited[p0]) continue;
 
         let qh = 0;
-        let qt = 0;
-        queueX[qt] = sx;
-        queueY[qt] = sy;
-        qt++;
+        let qt = 1;
+        queueX[0] = sx;
+        queueY[0] = sy;
         visited[p0] = 1;
 
         let minX = sx, maxX = sx, minY = sy, maxY = sy;
         let count = 0;
-        const borderPts: Point2D[] = [];
+        let bCount = 0;
 
         while (qh < qt) {
           const cx = queueX[qh];
@@ -309,28 +374,46 @@ export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
           if (cy > maxY) maxY = cy;
 
           let isEdge = false;
-          const nbs = [
-            [cx + 1, cy],
-            [cx - 1, cy],
-            [cx, cy + 1],
-            [cx, cy - 1],
-          ];
-          for (const [nx, ny] of nbs) {
-            if (nx < 0 || nx >= sw || ny < 0 || ny >= sh) {
-              isEdge = true;
-              continue;
-            }
-            const np = ny * sw + nx;
-            if (bin[np] === 0) {
-              isEdge = true;
-            } else if (!visited[np]) {
-              visited[np] = 1;
-              queueX[qt] = nx;
-              queueY[qt] = ny;
-              qt++;
-            }
+          const cIdx = cy * sw + cx;
+
+          // Right neighbor
+          if (cx + 1 >= sw) {
+            isEdge = true;
+          } else {
+            const np = cIdx + 1;
+            if (bin[np] === 0) isEdge = true;
+            else if (!visited[np]) { visited[np] = 1; queueX[qt] = cx + 1; queueY[qt] = cy; qt++; }
           }
-          if (isEdge) borderPts.push({ x: cx, y: cy });
+          // Left neighbor
+          if (cx - 1 < 0) {
+            isEdge = true;
+          } else {
+            const np = cIdx - 1;
+            if (bin[np] === 0) isEdge = true;
+            else if (!visited[np]) { visited[np] = 1; queueX[qt] = cx - 1; queueY[qt] = cy; qt++; }
+          }
+          // Bottom neighbor
+          if (cy + 1 >= sh) {
+            isEdge = true;
+          } else {
+            const np = cIdx + sw;
+            if (bin[np] === 0) isEdge = true;
+            else if (!visited[np]) { visited[np] = 1; queueX[qt] = cx; queueY[qt] = cy + 1; qt++; }
+          }
+          // Top neighbor
+          if (cy - 1 < 0) {
+            isEdge = true;
+          } else {
+            const np = cIdx - sw;
+            if (bin[np] === 0) isEdge = true;
+            else if (!visited[np]) { visited[np] = 1; queueX[qt] = cx; queueY[qt] = cy - 1; qt++; }
+          }
+
+          if (isEdge) {
+            borderX[bCount] = cx;
+            borderY[bCount] = cy;
+            bCount++;
+          }
         }
 
         const bw = maxX - minX + 1;
@@ -339,6 +422,11 @@ export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
         const aspect = bw / bh;
         if (aspect < 0.5 || aspect > 2.0) continue;
         if (count < bw * bh * 0.22) continue;
+
+        const borderPts: Point2D[] = new Array(bCount);
+        for (let i = 0; i < bCount; i++) {
+          borderPts[i] = { x: borderX[i], y: borderY[i] };
+        }
 
         // Convex hull of border points (Andrew's monotone chain) -> simplify to 4 corners!
         borderPts.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
@@ -443,6 +531,10 @@ export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
         const prev = foundMap.get(match.id);
         if (!prev || contrastScore > prev.score) {
           foundMap.set(match.id, { marker: { id: match.id, corners: ordered }, score: contrastScore });
+        }
+        if (liveFast && foundMap.size === 4) {
+          donePass = true;
+          break;
         }
       }
     }

@@ -11,7 +11,17 @@ interface Props {
   onClose: () => void;
 }
 
-const REQUIRED_STABLE_FRAMES = 2; // ~0.35s snappy lock before auto-shutter (like a document scanner!)
+const REQUIRED_STABLE_FRAMES = 2; // ~0.25s instant scanner lock once 4/4 markers are framed!
+const PROBE_INTERVAL_MS = 90;
+
+/** Distance in degrees from horizontal (handles both 0° and ±180° wraparound cleanly on Android/iOS). */
+function computeFlatTiltDeg(beta: number, gamma: number): number {
+  const b = Math.abs(beta);
+  const g = Math.abs(gamma);
+  const normB = Math.min(b, Math.abs(180 - b));
+  const normG = Math.min(g, Math.abs(180 - g));
+  return Math.hypot(normB, normG);
+}
 
 function markerCenter(m: DetectedMarker): Point2D {
   return {
@@ -99,7 +109,7 @@ function validateFourMarkersGeometry(
 
   const ratioTB = topLen / Math.max(1, botLen);
   const ratioLR = leftLen / Math.max(1, rightLen);
-  if (ratioTB < 0.66 || ratioTB > 1.50 || ratioLR < 0.66 || ratioLR > 1.50) {
+  if (ratioTB < 0.64 || ratioTB > 1.56 || ratioLR < 0.64 || ratioLR > 1.56) {
     return {
       valid: false,
       ordered,
@@ -133,6 +143,7 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
   const capturedRef = useRef(false);
   const prevCentersRef = useRef<Point2D[] | null>(null);
   const stableRef = useRef(0);
+  const validStreakRef = useRef(0);
 
   const triggerCapture = useCallback(() => {
     if (capturedRef.current) return;
@@ -140,7 +151,8 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
     if (!v || v.videoWidth < 50) return;
     capturedRef.current = true;
     try {
-      navigator.vibrate?.(45);
+      const ua = (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+      if (!ua || ua.hasBeenActive) navigator.vibrate?.(45);
     } catch {
       // ignore
     }
@@ -151,7 +163,7 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
     c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
     window.setTimeout(() => {
       onCaptureCanvas(c);
-    }, 60);
+    }, 35);
   }, [onCaptureCanvas]);
 
   useEffect(() => {
@@ -165,6 +177,16 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
           video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         });
+        // Enable continuous autofocus where supported (Android Chrome/Brave) so ArUco snaps crisp fast
+        try {
+          const track = stream.getVideoTracks()[0];
+          const caps = track?.getCapabilities?.() as { focusMode?: string[] } | undefined;
+          if (caps?.focusMode?.includes('continuous')) {
+            await track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] });
+          }
+        } catch {
+          // optional browser hint
+        }
         if (stopped) {
           stream.getTracks().forEach((tr) => tr.stop());
           return;
@@ -174,30 +196,36 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
           await videoRef.current.play();
         }
 
-        // Fast non-overlapping ArUco + stability probe every 140 ms (locks & shoots in ~0.35 s!)
+        // Fast zero-GC non-overlapping ArUco + stability probe every 90 ms (locks & shoots in ~0.25 s!)
         const probe = document.createElement('canvas');
-        const pctx = probe.getContext('2d')!;
+        const pctx = probe.getContext('2d', { willReadFrequently: true })!;
         const tick = () => {
           if (stopped || capturedRef.current) return;
           const v = videoRef.current;
           const ov = overlayRef.current;
           if (!v || !ov || v.videoWidth < 100) {
-            timer = window.setTimeout(tick, 140);
+            timer = window.setTimeout(tick, PROBE_INTERVAL_MS);
             return;
           }
 
           const s = Math.min(1, 960 / Math.max(v.videoWidth, v.videoHeight));
-          probe.width = Math.round(v.videoWidth * s);
-          probe.height = Math.round(v.videoHeight * s);
-          pctx.drawImage(v, 0, 0, probe.width, probe.height);
-          const found = detectArucoMarkers(pctx.getImageData(0, 0, probe.width, probe.height));
+          const pw = Math.round(v.videoWidth * s);
+          const ph = Math.round(v.videoHeight * s);
+          if (probe.width !== pw || probe.height !== ph) {
+            probe.width = pw;
+            probe.height = ph;
+          }
+          pctx.drawImage(v, 0, 0, pw, ph);
+          const found = detectArucoMarkers(pctx.getImageData(0, 0, pw, ph), { maxDim: 960, liveFast: true });
           setMarkersFound(found.length);
 
-          const check = validateFourMarkersGeometry(found, probe.width, probe.height);
+          const check = validateFourMarkersGeometry(found, pw, ph);
 
-          // Draw live AR overlay
-          ov.width = probe.width;
-          ov.height = probe.height;
+          // Draw live AR overlay (reuse backing store if dims unchanged)
+          if (ov.width !== pw || ov.height !== ph) {
+            ov.width = pw;
+            ov.height = ph;
+          }
           const octx = ov.getContext('2d')!;
           octx.clearRect(0, 0, ov.width, ov.height);
 
@@ -229,29 +257,32 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
             octx.stroke();
           }
 
-          // Check gyro tilt (homography + 3D parallax handles up to 20° cleanly!) + hand stability
-          const curTilt = tiltRef.current ? Math.hypot(tiltRef.current.beta, tiltRef.current.gamma) : null;
-          const tiltOk = curTilt === null || curTilt <= 20;
+          // Normalized flat tilt: ArUco perspective ratio already guards framing; only block extreme >32° angles!
+          const curTilt = tiltRef.current ? computeFlatTiltDeg(tiltRef.current.beta, tiltRef.current.gamma) : null;
+          const tiltOk = curTilt === null || curTilt <= 32;
 
           if (check.valid && check.centers) {
             if (!tiltOk) {
               stableRef.current = 0;
+              validStreakRef.current = 0;
               setStableCount(0);
               setGuideHint(lang === 'es' ? 'Pon el móvil un poco más paralelo' : 'Hold phone slightly flatter');
               prevCentersRef.current = check.centers;
-              timer = window.setTimeout(tick, 140);
+              timer = window.setTimeout(tick, PROBE_INTERVAL_MS);
               return;
             }
+            validStreakRef.current += 1;
             const prev = prevCentersRef.current;
-            let steady = true;
+            let maxDrift = 0;
             if (prev && prev.length === 4) {
-              const maxDrift = Math.max(
+              maxDrift = Math.max(
                 ...check.centers.map((c, i) => Math.hypot(c.x - prev[i].x, c.y - prev[i].y))
               );
-              // 24 px drift tolerance at 960 px (~2.5% frame) ignores natural hand tremor while stopping motion blur!
-              steady = maxDrift <= 24;
             }
             prevCentersRef.current = check.centers;
+
+            // 26 px drift tolerance at 960 px (~2.7% frame) OR 4 consecutive valid 4/4 frames with mild drift (<= 40 px)
+            const steady = maxDrift <= 26 || (validStreakRef.current >= 4 && maxDrift <= 40);
 
             if (steady) {
               stableRef.current += 1;
@@ -270,20 +301,21 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
                 setGuideHint(lang === 'es' ? '¡4/4 listos! Pulsa Capturar' : '4/4 ready! Tap Capture');
               }
             } else {
-              stableRef.current = Math.max(1, stableRef.current - 1);
+              stableRef.current = Math.max(1, stableRef.current);
               setStableCount(stableRef.current);
-              setGuideHint(lang === 'es' ? 'Quieto un instante...' : 'Hold still...');
+              setGuideHint(lang === 'es' ? 'Un instante quieto...' : 'Hold still a moment...');
             }
           } else {
             // Graceful decay on 1 single flickered frame (3/4) so hand autofocus hunting never resets everything to 0!
+            validStreakRef.current = found.length === 3 ? Math.max(0, validStreakRef.current - 1) : 0;
             stableRef.current = found.length === 3 ? Math.max(0, stableRef.current - 1) : 0;
             if (found.length < 3) prevCentersRef.current = null;
             setStableCount(stableRef.current);
             setGuideHint(lang === 'es' ? (check.hintEs ?? '') : (check.hintEn ?? ''));
           }
-          timer = window.setTimeout(tick, 140);
+          timer = window.setTimeout(tick, PROBE_INTERVAL_MS);
         };
-        timer = window.setTimeout(tick, 140);
+        timer = window.setTimeout(tick, 60);
       } catch {
         setErr(t.camStartErr);
       }
@@ -305,8 +337,8 @@ export function LiveCameraModal({ lang, onCaptureCanvas, onFallbackFile, onClose
     };
   }, [lang, t.camStartErr, triggerCapture]);
 
-  const tiltDeg = tilt ? Math.hypot(tilt.beta, tilt.gamma) : null;
-  const isLevel = tiltDeg === null || tiltDeg <= 12.0;
+  const tiltDeg = tilt ? computeFlatTiltDeg(tilt.beta, tilt.gamma) : null;
+  const isLevel = tiltDeg === null || tiltDeg <= 15.0;
   const lockPct = Math.min(100, Math.round((stableCount / REQUIRED_STABLE_FRAMES) * 100));
 
   return (

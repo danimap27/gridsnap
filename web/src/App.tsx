@@ -2122,7 +2122,12 @@ export default function App() {
           lang={lang}
           onCaptureCanvas={(c) => {
             setShowCameraModal(false);
-            runCalibrationOnCanvas(c, objectHeightMm, undefined, undefined, true);
+            // Let React paint the closed camera modal immediately before running full-res calibration!
+            window.requestAnimationFrame(() => {
+              window.setTimeout(() => {
+                runCalibrationOnCanvas(c, objectHeightMm, undefined, undefined, true);
+              }, 0);
+            });
           }}
           onFallbackFile={(f) => {
             setShowCameraModal(false);
