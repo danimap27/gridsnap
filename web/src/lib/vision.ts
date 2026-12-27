@@ -500,8 +500,8 @@ function buildScoreMap(
   }
 
   const rej = Math.max(0, Math.min(100, shadowRejection)) / 100;
-  // Shadow knee: at rej=0 -> 0.08; at rej=0.65 -> 0.37 (rejects up to 37% gray cast shadows); at rej=1.0 -> 0.54!
-  const shadowKnee = 0.08 + rej * 0.46;
+  // Shadow knee: at rej=0 -> 0.08; at rej=0.65 -> 0.41 (rejects up to 41% indoor cast shadows); at rej=1.0 -> 0.56!
+  const shadowKnee = 0.08 + rej * 0.50;
 
   const scoreMap = new Uint8Array(W * H);
   const edgeWeightedHist = new Float64Array(256);
@@ -523,25 +523,38 @@ function buildScoreMap(
       const dg = ng - bgG;
       let db = nb - bgB;
 
-      // Discount classic indoor Rayleigh cool-blue cast shadow tint (slight -R, +B, ~0 G)
-      if (resolvedBgMode === 'light' && rej > 0.15 && dr <= 0.008 && db >= -0.005 && db < 0.065 && Math.abs(dg) < 0.018) {
-        const coolMag = Math.min(-Math.min(0, dr), Math.max(0, db));
-        const damp = coolMag * (0.72 * rej);
-        dr += damp;
-        db -= damp;
-      }
-
-      // Attenuate noisy chromaticity on very dark pixels (sensor noise at low RGB)
-      const chromaTrust = Math.min(1, sum / 110);
-      const chromaDist = Math.hypot(dr, dg, db) * chromaTrust;
-      // Scale chromaticity into 0..255 score (a colored tool easily hits 75..255, gray shadow stays < 20!)
-      const chromaScore = Math.min(255, Math.max(0, (chromaDist - 0.012) * 1650));
-
       // 2. Relative darkness ratio (independent of absolute room brightness!)
       const relDark =
         resolvedBgMode === 'dark'
           ? Math.max(0, (L - expectedL) / Math.max(35, 255 - expectedL))
           : Math.max(0, (expectedL - L) / Math.max(40, expectedL));
+
+      // Discount BOTH cool-blue AND warm-amber dual-illuminant Planckian cast shadows!
+      // When paper is lit by mixed daylight + indoor bulb/wood bounce, shadows shift strictly along (+R,-B) or (-R,+B)
+      // with near-zero green-magenta shift (|dg| < 0.018) and modest magnitude (<= 0.068).
+      if (
+        resolvedBgMode === 'light' &&
+        rej > 0.15 &&
+        dr * db <= 0.0001 &&
+        Math.abs(dg) < 0.018 &&
+        Math.abs(dr) < 0.068 &&
+        Math.abs(db) < 0.068 &&
+        relDark < shadowKnee + 0.1
+      ) {
+        const planckMag = Math.min(Math.abs(dr), Math.abs(db));
+        const damp = planckMag * (0.88 * rej);
+        dr -= Math.sign(dr) * damp;
+        db -= Math.sign(db) * damp;
+      }
+
+      // Attenuate noisy chromaticity on very dark pixels & ignore subtle color-bounce glow on lit paper (L > expectedL)
+      const chromaTrust = Math.min(1, sum / 110);
+      let chromaDist = Math.hypot(dr, dg, db) * chromaTrust;
+      if (resolvedBgMode === 'light' && L > expectedL + 4 && chromaDist < 0.075) {
+        chromaDist *= 0.25;
+      }
+      // Scale chromaticity into 0..255 score (a colored tool easily hits 85..255, dual-illuminant shadow stays < 22!)
+      const chromaScore = Math.min(255, Math.max(0, (chromaDist - 0.014) * 1600));
 
       // 3. Check user-clicked shadow eyedropper exclusions!
       let excludedBySample = false;

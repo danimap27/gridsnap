@@ -205,16 +205,16 @@ export function ContourEditor2D({
             : '🎯 Click directly on the gray shadow in the photo to remove it'}
         </div>
       )}
-      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-2 text-[11px] font-mono">
+      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-1.5 text-[10px] sm:text-[11px] font-mono">
         <span className="rounded bg-stone-950/85 px-2 py-0.5 text-amber-300 border border-amber-500/40">
-          ▬ Contorno corregido
+          ▬ {lang === 'es' ? 'Contorno corregido' : 'Corrected contour'}
         </span>
         <span className="rounded bg-stone-950/85 px-2 py-0.5 text-red-400 border border-red-500/40">
-          --- 2D sin paralaje
+          --- {lang === 'es' ? '2D sin paralaje' : 'Raw 2D'}
         </span>
         {showFingerNotches && (
           <span className="rounded bg-stone-950/85 px-2 py-0.5 text-sky-300 border border-sky-500/40">
-            ◯ Rebajes dedos (auto)
+            ◯ {lang === 'es' ? 'Rebajes dedos' : 'Finger scoops'}
           </span>
         )}
       </div>

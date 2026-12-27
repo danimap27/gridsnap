@@ -538,20 +538,20 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen flex-col bg-stone-950 text-stone-100">
-      {/* Top Precision Header */}
-      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-stone-800 bg-stone-950/90 px-4 py-2.5 backdrop-blur-md">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500 text-stone-950 shadow-sm shadow-amber-500/30">
-            <Grid3X3 className="h-5 w-5 stroke-[2.4]" />
+      {/* Top Precision Header (non-sticky on narrow phones so viewport has max space!) */}
+      <header className="md:sticky md:top-0 z-20 flex flex-wrap items-center justify-between gap-2 border-b border-stone-800 bg-stone-950/90 px-3 sm:px-4 py-2 sm:py-2.5 backdrop-blur-md">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg bg-amber-500 text-stone-950 shadow-sm shadow-amber-500/30">
+            <Grid3X3 className="h-4 w-4 sm:h-5 sm:w-5 stroke-[2.4]" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight text-stone-50">GridSnap</h1>
+              <h1 className="text-sm sm:text-base font-bold tracking-tight text-stone-50">GridSnap</h1>
               <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-emerald-300 border border-emerald-500/30">
                 {t.badgeLocal}
               </span>
             </div>
-            <p className="text-[11px] text-stone-400">{t.tagline}</p>
+            <p className="hidden sm:block text-[11px] text-stone-400">{t.tagline}</p>
           </div>
         </div>
 
