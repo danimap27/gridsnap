@@ -161,24 +161,38 @@ export function computeAutoFingerNotches(polyCenteredMm: Point2D[], radiusMm = 1
   const majX = Math.cos(theta), majY = Math.sin(theta);
   const minX = -majY, minY = majX;
 
-  // 3. Measure actual cross-section width right at the area centroid (tight +-6 mm band first)
+  // 3. Exact ray-segment intersection right through the area centroid (pm = 0) along the minor axis!
+  // This guarantees BOTH anchor points lie strictly ON the actual polygon wall (even on sharply tapered
+  // or asymmetric tools like scissors!), so finger scoops NEVER float detached in 3D!
   let lo = Infinity, hi = -Infinity;
-  for (const band of [6.0, 14.0, 1e6]) {
+  for (let i = 0; i < n; i++) {
+    const a = polyCenteredMm[i];
+    const b = polyCenteredMm[(i + 1) % n];
+    const pma = (a.x - cx) * majX + (a.y - cy) * majY;
+    const pmb = (b.x - cx) * majX + (b.y - cy) * majY;
+    if ((pma <= 0 && pmb >= 0) || (pma >= 0 && pmb <= 0)) {
+      const denom = pmb - pma;
+      const t = Math.abs(denom) > 1e-6 ? -pma / denom : 0.5;
+      const ix = a.x + (b.x - a.x) * t;
+      const iy = a.y + (b.y - a.y) * t;
+      const pn = (ix - cx) * minX + (iy - cy) * minY;
+      if (pn < lo) lo = pn;
+      if (pn > hi) hi = pn;
+    }
+  }
+  // Fallback if degenerate polygon had no clean crossing
+  if (!isFinite(lo) || !isFinite(hi) || hi - lo < 1.5) {
     lo = Infinity; hi = -Infinity;
     for (const p of resampled) {
-      const pm = (p.x - cx) * majX + (p.y - cy) * majY;
-      if (Math.abs(pm) <= band) {
-        const pn = (p.x - cx) * minX + (p.y - cy) * minY;
-        if (pn < lo) lo = pn;
-        if (pn > hi) hi = pn;
-      }
+      const pn = (p.x - cx) * minX + (p.y - cy) * minY;
+      if (pn < lo) lo = pn;
+      if (pn > hi) hi = pn;
     }
-    if (isFinite(lo) && isFinite(hi) && hi - lo >= 2.0) break;
   }
   if (!isFinite(lo) || !isFinite(hi)) { lo = -10; hi = 10; }
 
-  // Small 18% outward offset guarantees the circle merges deeply into the cavity (never floating detached!)
-  const out = radiusMm * 0.18;
+  // 25% outward offset embeds 75% of the scoop radius right through the polygon wall -> always merged!
+  const out = radiusMm * 0.25;
   return [
     { x: cx + minX * (hi + out), y: cy + minY * (hi + out), radius: radiusMm },
     { x: cx + minX * (lo - out), y: cy + minY * (lo - out), radius: radiusMm },
@@ -470,7 +484,8 @@ function buildSharpEdgeClosedMask(
   roi: ImageData,
   pxPerMm: number,
   shadowRejection: number,
-  strictMode = false
+  strictMode = false,
+  bgPlane?: { meanL: number; mx: number; my: number; slopeX: number; slopeY: number }
 ): Uint8Array {
   const { width: W, height: H, data } = roi;
   const targetPxPerMm = 2.0;
@@ -556,8 +571,8 @@ function buildSharpEdgeClosedMask(
   //   weakT >= 39 stays FAR above soft cast shadow gradients (<= 26), while crisp metallic/printed blades spike 65..250!
   // - gentle mode (white Anker charger / pastel mouse fallback): catches subtle white-on-white rims!
   const rej = Math.max(0, Math.min(100, shadowRejection)) / 100;
-  const strongT = strictMode ? 72 + rej * 24 : 34 + rej * 20;
-  const weakT = strictMode ? 48 + rej * 16 : 15 + rej * 9;
+  const strongT = strictMode ? 80 + rej * 24 : 34 + rej * 20;
+  const weakT = strictMode ? 54 + rej * 16 : 15 + rej * 9;
 
   const edges = new Uint8Array(sN);
   const qx = new Int32Array(sN);
@@ -622,6 +637,31 @@ function buildSharpEdgeClosedMask(
   const closed = morphBox(edges, rClose, true);
   let filledSmall = fillInteriorHoles(closed, sw, sh);
   filledSmall = morphBox(filledSmall, rClose, false);
+
+  if (strictMode) {
+    // Reject dark gray cast-shadow interiors using the EXACT local illumination plane BEFORE morphological opening
+    // so any thin bright penumbra shell or contact-shadow tip is erased by morphBox(open), while solid white/patterned blades survive!
+    const meanL = bgPlane?.meanL ?? 210;
+    const mx = bgPlane?.mx ?? W * 0.5;
+    const my = bgPlane?.my ?? H * 0.5;
+    const slopeX = bgPlane?.slopeX ?? 0;
+    const slopeY = bgPlane?.slopeY ?? 0;
+    for (let sy = 0; sy < sh; sy++) {
+      const fy = (sy + 0.5) * ds;
+      const sRow = sy * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        const i = sRow + sx;
+        if (!filledSmall[i]) continue;
+        const fx = (sx + 0.5) * ds;
+        const expectedL = Math.max(40, Math.min(255, meanL + slopeX * (fx - mx) + slopeY * (fy - my)));
+        const l = 0.299 * rRaw[i] + 0.587 * gRaw[i] + 0.114 * bRaw[i];
+        if (l < expectedL * 0.84 && mag[i] < 95) {
+          filledSmall[i] = 0;
+        }
+      }
+    }
+  }
+
   filledSmall = morphBox(filledSmall, rOpen, false);
   filledSmall = morphBox(filledSmall, rOpen, true);
 
@@ -869,7 +909,14 @@ function buildScoreMap(
   }
 
   if (useGentleEdges || resolvedBgMode === 'light') {
-    const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection, !useGentleEdges);
+    const strict = !useGentleEdges;
+    const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection, strict, {
+      meanL,
+      mx,
+      my,
+      slopeX,
+      slopeY,
+    });
     for (let i = 0; i < W * H; i++) {
       if (edgeMask[i] && scoreMap[i] < 135) {
         scoreMap[i] = 135;
