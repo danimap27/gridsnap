@@ -264,6 +264,30 @@ export async function buildCadInBrowser(tools: ToolTrace[], cfg: BinConfig): Pro
         fullCs = fullCs.add(CrossSection.circle(n.radius, 20).translate([rn.x + t.offsetX, rn.y + t.offsetY]));
       }
     }
+    if (cfg.keepIslands && t.holePolygonsMm && t.holePolygonsMm.length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let islandCs: any = null;
+      const shrink = Math.max(0.4, cfg.clearanceMm + 0.25);
+      for (const hPoly of t.holePolygonsMm) {
+        if (hPoly.length < 3) continue;
+        const hPts: [number, number][] = ensureCCW(
+          hPoly.map((p) => {
+            const rp = transformPoint(p, t.rotationDeg, t.mirrorX);
+            return [rp.x + t.offsetX, rp.y + t.offsetY];
+          })
+        );
+        let hCs = new CrossSection([hPts], 'Positive');
+        hCs = hCs.offset(-shrink, 'Round', 2, 12);
+        if (hCs.area() >= 22) {
+          islandCs = islandCs ? islandCs.add(hCs) : hCs;
+        }
+      }
+      if (islandCs) {
+        // Leave solid central pillar(s) inside scissor rings / tape rolls & keep shadowboard floor non-overlapping!
+        fullCs = fullCs.subtract(islandCs);
+        bodyCs = bodyCs.subtract(islandCs);
+      }
+    }
     const depthMm = Math.max(3, t.customDepthMm ?? cfg.cavityDepthMm);
     toolEntries.push({
       cs: fullCs,

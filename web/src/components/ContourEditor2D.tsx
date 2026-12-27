@@ -1,18 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { Lang, ToolTrace } from '../lib/types';
+import { Lang, SamPoint, ToolTrace } from '../lib/types';
 import { RectifiedWorkspace } from '../lib/vision';
 import { STRINGS } from '../lib/i18n';
 
 interface Props {
   workspace: RectifiedWorkspace | null;
   tools: ToolTrace[];
-  brushMode: 'none' | 'add' | 'erase' | 'sample_shadow';
+  brushMode: 'none' | 'add' | 'erase' | 'sample_shadow' | 'sam_add' | 'sam_remove';
   brushRadiusMm: number;
   showFingerNotches: boolean;
+  showIslands?: boolean;
+  samPoints?: SamPoint[];
   paperScale?: number;
   lang?: Lang;
   onMaskStrokeEnd: () => void;
   onPickShadowPixel?: (px: number, py: number) => void;
+  onSamPoint?: (pt: SamPoint) => void;
 }
 
 export function ContourEditor2D({
@@ -21,10 +24,13 @@ export function ContourEditor2D({
   brushMode,
   brushRadiusMm,
   showFingerNotches,
+  showIslands = false,
+  samPoints = [],
   paperScale = 1.0,
   lang = 'es',
   onMaskStrokeEnd,
   onPickShadowPixel,
+  onSamPoint,
 }: Props) {
   const t = STRINGS[lang];
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -113,6 +119,28 @@ export function ContourEditor2D({
         ctx.restore();
       }
 
+      // Optional internal islands (e.g., scissor finger rings -> central locking pillars!)
+      if (showIslands && tool.holePolygonsMm && tool.holePolygonsMm.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = '#34d399';
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([5, 3]);
+        for (const hPoly of tool.holePolygonsMm) {
+          if (hPoly.length < 3) continue;
+          ctx.beginPath();
+          hPoly.forEach((p, idx) => {
+            const q = centeredToPx(p);
+            if (idx === 0) ctx.moveTo(q.x, q.y);
+            else ctx.lineTo(q.x, q.y);
+          });
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       // Auto PCA finger scoops
       if (showFingerNotches) {
         ctx.save();
@@ -129,12 +157,40 @@ export function ContourEditor2D({
         ctx.restore();
       }
     }
+
+    // Draw interactive SlimSAM prompt points (+ green / - red)
+    if (samPoints.length > 0) {
+      ctx.save();
+      const rDot = Math.max(8, Math.round(2.4 * pxPerMm));
+      for (const pt of samPoints) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rDot, 0, Math.PI * 2);
+        ctx.fillStyle = pt.label === 1 ? '#10b981' : '#ef4444';
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        // Draw crisp + or - inside marker
+        ctx.beginPath();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.2;
+        const arm = rDot * 0.48;
+        ctx.moveTo(pt.x - arm, pt.y);
+        ctx.lineTo(pt.x + arm, pt.y);
+        if (pt.label === 1) {
+          ctx.moveTo(pt.x, pt.y - arm);
+          ctx.lineTo(pt.x, pt.y + arm);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
   };
 
   useEffect(() => {
     redraw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspace, tools, showFingerNotches, paperScale]);
+  }, [workspace, tools, showFingerNotches, showIslands, samPoints, paperScale]);
 
   const paintAt = (clientX: number, clientY: number) => {
     if (!workspace || brushMode === 'none' || !canvasRef.current) return;
@@ -174,8 +230,21 @@ export function ContourEditor2D({
         className={`max-h-full max-w-full rounded object-contain shadow-lg ${
           brushMode !== 'none' ? 'cursor-crosshair' : 'cursor-default'
         }`}
+        onContextMenu={(e) => {
+          if (brushMode === 'sam_add' || brushMode === 'sam_remove') e.preventDefault();
+        }}
         onPointerDown={(e) => {
           if (brushMode === 'none') return;
+          if (brushMode === 'sam_add' || brushMode === 'sam_remove') {
+            if (!workspace || !canvasRef.current || !onSamPoint) return;
+            const rect = canvasRef.current.getBoundingClientRect();
+            const px = Math.round(((e.clientX - rect.left) / rect.width) * workspace.roiData.width);
+            const py = Math.round(((e.clientY - rect.top) / rect.height) * workspace.roiData.height);
+            const isRightClick = e.button === 2;
+            const label: 1 | 0 = isRightClick ? 0 : brushMode === 'sam_add' ? 1 : 0;
+            onSamPoint({ x: px, y: py, label });
+            return;
+          }
           if (brushMode === 'sample_shadow') {
             if (!workspace || !canvasRef.current || !onPickShadowPixel) return;
             const rect = canvasRef.current.getBoundingClientRect();
@@ -203,6 +272,23 @@ export function ContourEditor2D({
           {lang === 'es'
             ? '🎯 Haz clic sobre la sombra gris en la foto para eliminarla'
             : '🎯 Click directly on the gray shadow in the photo to remove it'}
+        </div>
+      )}
+      {(brushMode === 'sam_add' || brushMode === 'sam_remove') && (
+        <div
+          className={`pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-lg ${
+            brushMode === 'sam_add'
+              ? 'border-emerald-400/70 bg-emerald-950/90 text-emerald-100'
+              : 'border-red-400/70 bg-red-950/90 text-red-100'
+          }`}
+        >
+          {brushMode === 'sam_add'
+            ? lang === 'es'
+              ? '✨ Toca sobre la pieza para incluirla (clic derecho = quitar)'
+              : '✨ Tap the tool to include it (right-click = exclude)'
+            : lang === 'es'
+              ? '✂️ Toca la sombra o zona que sobra para excluirla'
+              : '✂️ Tap shadow or unwanted area to exclude it'}
         </div>
       )}
       <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-1.5 text-[10px] sm:text-[11px] font-mono">

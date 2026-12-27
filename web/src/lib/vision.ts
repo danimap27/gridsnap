@@ -1,4 +1,15 @@
-import { BgMode, CameraPose, ContourSnapMode, FingerNotch, PaperType, Point2D, ShadowSample, SHEETS, ToolTrace } from './types';
+import {
+  BgMode,
+  CameraPose,
+  ContourSnapMode,
+  DetectedPaperScale,
+  FingerNotch,
+  PaperType,
+  Point2D,
+  ShadowSample,
+  SHEETS,
+  ToolTrace,
+} from './types';
 import {
   applyHomography,
   computeHomography,
@@ -414,6 +425,8 @@ export interface RectifiedWorkspace {
   /** Precomputed color-difference score map (0..255) for instant live threshold sliders */
   scoreMap: Uint8Array;
   defaultThreshold: number;
+  /** Auto-detected physical printer scale from the 4 A4/Letter sheet borders against the desk (if visible) */
+  detectedPaperScale?: DetectedPaperScale | null;
 }
 
 /** Warp source photo to exact millimeter orthogonal sheet canvas using inverse homography. */
@@ -1355,6 +1368,115 @@ export function extractContoursFromMask(mask: Uint8Array, W: number, H: number, 
 }
 
 /**
+ * Auto-detect 2D printer scaling (e.g. 97.7% shrink when printer driver applied "Fit to Page")
+ * by scanning the 4 physical paper-to-table borders in ArUco-calibrated sheet coordinates!
+ * Only returns a result when both X and Y paper edges have clear contrast (>= 22 lum) and agree within 3.5%.
+ */
+function detectAutoPaperScale(
+  srcData: ImageData,
+  H_sheetToImg: number[],
+  paper: PaperType
+): DetectedPaperScale | null {
+  const spec = SHEETS[paper];
+  const { width: sW, height: sH, data } = srcData;
+  const h0 = H_sheetToImg[0], h1 = H_sheetToImg[1], h2 = H_sheetToImg[2];
+  const h3 = H_sheetToImg[3], h4 = H_sheetToImg[4], h5 = H_sheetToImg[5];
+  const h6 = H_sheetToImg[6], h7 = H_sheetToImg[7], h8 = H_sheetToImg[8];
+
+  const sampleLum = (xmm: number, ymm: number): number | null => {
+    const w = h6 * xmm + h7 * ymm + h8;
+    if (Math.abs(w) < 1e-6) return null;
+    const sx = Math.round((h0 * xmm + h1 * ymm + h2) / w);
+    const sy = Math.round((h3 * xmm + h4 * ymm + h5) / w);
+    if (sx < 1 || sx >= sW - 1 || sy < 1 || sy >= sH - 1) return null;
+    const idx = (sy * sW + sx) * 4;
+    return 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+  };
+
+  const median = (arr: number[]): number => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+
+  const findEdge = (
+    fixedStart: number,
+    fixedEnd: number,
+    fixedSteps: number,
+    scanStart: number,
+    scanEnd: number,
+    scanSteps: number,
+    isHoriz: boolean
+  ): number | null => {
+    const hits: number[] = [];
+    for (let fi = 0; fi < fixedSteps; fi++) {
+      const fix = fixedStart + ((fixedEnd - fixedStart) * fi) / Math.max(1, fixedSteps - 1);
+      const vals: number[] = [];
+      let ok = true;
+      for (let si = 0; si < scanSteps; si++) {
+        const sc = scanStart + ((scanEnd - scanStart) * si) / Math.max(1, scanSteps - 1);
+        const lum = isHoriz ? sampleLum(sc, fix) : sampleLum(fix, sc);
+        if (lum === null) {
+          ok = false;
+          break;
+        }
+        vals.push(lum);
+      }
+      if (!ok || vals.length < 16) continue;
+      const paperL = median(vals.slice(0, 8));
+      const deskL = median(vals.slice(-8));
+      if (paperL - deskL < 22) continue;
+      const midL = 0.5 * (paperL + deskL);
+      for (let k = 2; k < vals.length - 1; k++) {
+        if (vals[k] >= midL && vals[k + 1] < midL) {
+          const frac = (vals[k] - midL) / Math.max(1e-3, vals[k] - vals[k + 1]);
+          const sc0 = scanStart + ((scanEnd - scanStart) * k) / Math.max(1, scanSteps - 1);
+          const sc1 = scanStart + ((scanEnd - scanStart) * (k + 1)) / Math.max(1, scanSteps - 1);
+          hits.push(sc0 + frac * (sc1 - sc0));
+          break;
+        }
+      }
+    }
+    return hits.length >= 6 ? median(hits) : null;
+  };
+
+  const leftX = findEdge(55, spec.heightMm - 55, 22, 8, -16, 49, true);
+  const rightX = findEdge(55, spec.heightMm - 55, 22, spec.widthMm - 8, spec.widthMm + 16, 49, true);
+  const topY = findEdge(55, spec.widthMm - 55, 18, 8, -18, 53, false);
+  const botY = findEdge(55, spec.widthMm - 55, 18, spec.heightMm - 8, spec.heightMm + 18, 53, false);
+
+  if (leftX === null || rightX === null || topY === null || botY === null) return null;
+  const wNom = rightX - leftX;
+  const hNom = botY - topY;
+  if (wNom <= 0 || hNom <= 0) return null;
+
+  const scaleX = spec.widthMm / wNom;
+  const scaleY = spec.heightMm / hNom;
+  if (scaleX < 0.88 || scaleX > 1.06 || scaleY < 0.88 || scaleY > 1.06) return null;
+  if (Math.abs(scaleX - scaleY) > 0.035) return null;
+
+  const scale = (scaleX + scaleY) / 2;
+  return {
+    scale,
+    barMm: Number((scale * 100).toFixed(1)),
+    scaleX,
+    scaleY,
+  };
+}
+
+/** Point-in-polygon test (ray casting) to assign detected interior holes to their parent tool contour. */
+function pointInPoly(pt: Point2D, poly: Point2D[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    if ((yi > pt.y) !== (yj > pt.y) && pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-9) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/**
  * Calibrate & rectify an uploaded photo (auto ArUco detection, or manual 4-corner fallback!).
  */
 export function calibrateAndRectifyPhoto(
@@ -1420,6 +1542,7 @@ export function calibrateAndRectifyPhoto(
     markersFound
   );
 
+  const detectedPaperScale = mode === 'aruco' ? detectAutoPaperScale(imgData, H_sheetToImg, paper) : null;
   const sheetCanvas = warpImageToSheet(imgData, H_sheetToImg, paper, pxPerMm);
   const padY = spec.marginMm + spec.markerSizeMm + 4;
   const padX = spec.marginMm + 3;
@@ -1455,6 +1578,7 @@ export function calibrateAndRectifyPhoto(
     mask,
     scoreMap,
     defaultThreshold,
+    detectedPaperScale,
   };
 }
 
@@ -1492,6 +1616,33 @@ export function extractToolsFromWorkspace(
   const minAreaPx = Math.round(70 * ws.pxPerMm * ws.pxPerMm);
   const rawContours = extractContoursFromMask(ws.mask, W, H, minAreaPx);
 
+  // Extract genuine large interior holes (area >= 75 mm², e.g. scissor finger rings!) that sit inside ws.mask
+  // while scoring below threshold in ws.scoreMap (so white solid tools are NEVER falsely pierced!)
+  const holeMask = new Uint8Array(W * H);
+  const holeThresh = Math.max(18, Math.round(ws.defaultThreshold * 0.85));
+  for (let i = 0; i < W * H; i++) {
+    if (ws.mask[i] === 1 && ws.scoreMap[i] < holeThresh) {
+      holeMask[i] = 1;
+    }
+  }
+  const minHolePx = Math.round(75 * ws.pxPerMm * ws.pxPerMm);
+  const rawHoleContours = extractContoursFromMask(holeMask, W, H, minHolePx);
+  const holeSheetPolys: { sheetPts: Point2D[]; centroidPx: Point2D }[] = [];
+  for (const hc of rawHoleContours) {
+    const simpH = simplifyClosedPolygon(hc, simplifyEpsMm * ws.pxPerMm);
+    if (simpH.length < 3) continue;
+    let hx = 0, hy = 0;
+    for (const p of simpH) { hx += p.x; hy += p.y; }
+    hx /= simpH.length; hy /= simpH.length;
+    holeSheetPolys.push({
+      centroidPx: { x: hx, y: hy },
+      sheetPts: simpH.map((p) => ({
+        x: ws.roiOffsetMm.x + p.x / ws.pxPerMm,
+        y: ws.roiOffsetMm.y + p.y / ws.pxPerMm,
+      })),
+    });
+  }
+
   const traces: ToolTrace[] = [];
   rawContours.forEach((cnt, idx) => {
     const simpPx = simplifyClosedPolygon(cnt, simplifyEpsMm * ws.pxPerMm);
@@ -1524,6 +1675,22 @@ export function extractToolsFromWorkspace(
     const refined = refineContourPolygon(baseCentered, contourMode);
     const notches = computeAutoFingerNotches(refined, 11);
 
+    // Attach any genuine interior holes belonging strictly inside this outer contour
+    const rawHoleSheetPolygonsMm: Point2D[][] = [];
+    const holePolygonsMm: Point2D[][] = [];
+    for (const h of holeSheetPolys) {
+      if (pointInPoly(h.centroidPx, simpPx)) {
+        rawHoleSheetPolygonsMm.push(h.sheetPts);
+        const { corrected: hCorr } = applyParallaxToPolygon(
+          h.sheetPts,
+          ws.pose,
+          objectHeightMm * parallaxRatio,
+          s
+        );
+        holePolygonsMm.push(hCorr.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s })));
+      }
+    }
+
     let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
     for (const p of refined) {
       if (p.x < rMinX) rMinX = p.x;
@@ -1539,6 +1706,8 @@ export function extractToolsFromWorkspace(
       correctedSheetPolygonMm: corrected,
       basePolygonMm: baseCentered,
       polygonMm: refined,
+      rawHoleSheetPolygonsMm: rawHoleSheetPolygonsMm.length > 0 ? rawHoleSheetPolygonsMm : undefined,
+      holePolygonsMm: holePolygonsMm.length > 0 ? holePolygonsMm : undefined,
       sheetCentroidMm: { x: cx, y: cy },
       offsetX: 0,
       offsetY: 0,
@@ -1589,6 +1758,13 @@ export function recomputeToolParallax(
   const cy = (minY + maxY) / 2;
   const baseCentered = corrected.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
   const refined = refineContourPolygon(baseCentered, mode);
+  const holePolygonsMm =
+    tool.rawHoleSheetPolygonsMm && tool.rawHoleSheetPolygonsMm.length > 0
+      ? tool.rawHoleSheetPolygonsMm.map((hPts) => {
+          const { corrected: hCorr } = applyParallaxToPolygon(hPts, pose, objectHeightMm * parallaxRatio, s);
+          return hCorr.map((p) => ({ x: (p.x - cx) * s, y: -(p.y - cy) * s }));
+        })
+      : tool.holePolygonsMm;
   let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
   for (const p of refined) {
     if (p.x < rMinX) rMinX = p.x;
@@ -1601,6 +1777,7 @@ export function recomputeToolParallax(
     correctedSheetPolygonMm: corrected,
     basePolygonMm: baseCentered,
     polygonMm: refined,
+    holePolygonsMm,
     sheetCentroidMm: { x: cx, y: cy },
     contourMode: mode,
     objectHeightMm,

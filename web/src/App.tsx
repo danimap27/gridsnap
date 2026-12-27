@@ -43,6 +43,7 @@ import {
   Lang,
   PaperType,
   Point2D,
+  SamPoint,
   ToolTrace,
 } from './lib/types';
 import { detectInitialLang, STRINGS } from './lib/i18n';
@@ -65,6 +66,12 @@ import {
   runNeuralSegmentation,
   subscribeNeuralLoadState,
 } from './lib/neuralSeg';
+import {
+  decodeSamPoints,
+  encodeSamImage,
+  SamEncodedImage,
+  SamLoadState,
+} from './lib/samSeg';
 import {
   buildBinaryStlBlob,
   buildCadInBrowser,
@@ -98,6 +105,7 @@ const DEFAULT_BIN: BinConfig = {
   screws: false,
   stackingLip: true,
   fingerNotches: true,
+  keepIslands: false,
   bonusPocket: false,
   shadowboardInlay: true,
   inlayThicknessMm: 0.6,
@@ -132,16 +140,23 @@ export default function App() {
   const [measuredBarInput, setMeasuredBarInput] = useState<string>('100');
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
-  const [segEngine, setSegEngine] = useState<'neural' | 'classic'>('neural');
+  const [segEngine, setSegEngine] = useState<'neural' | 'sam' | 'classic'>('neural');
   const [neuralState, setNeuralState] = useState<NeuralLoadState>('idle');
   const [neuralRunning, setNeuralRunning] = useState<boolean>(false);
   const [neuralMs, setNeuralMs] = useState<number | null>(null);
+  const [neuralRefineZoom, setNeuralRefineZoom] = useState<boolean>(true);
+  const [samState, setSamState] = useState<SamLoadState>('idle');
+  const [samPoints, setSamPoints] = useState<SamPoint[]>([]);
+  const [samMaskChoice, setSamMaskChoice] = useState<'auto' | 0 | 1 | 2>('auto');
+  const [samSelectedMask, setSamSelectedMask] = useState<0 | 1 | 2>(0);
+  const [samMaskStats, setSamMaskStats] = useState<{ iou: number; areaPct: number }[]>([]);
+  const [samMs, setSamMs] = useState<number | null>(null);
   const [shadowRejection, setShadowRejection] = useState<number>(65);
   const [edgeAssist, setEdgeAssist] = useState<boolean>(false);
   const [threshold, setThreshold] = useState<number>(128);
   const [objectHeightMm, setObjectHeightMm] = useState<number>(12);
   const [parallaxRatio, setParallaxRatio] = useState<number>(1.0);
-  const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase' | 'sample_shadow'>('none');
+  const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase' | 'sample_shadow' | 'sam_add' | 'sam_remove'>('none');
   const [brushRadiusMm, setBrushRadiusMm] = useState<number>(4);
 
   const [scannedTools, setScannedTools] = useState<ToolTrace[]>([]);
@@ -182,6 +197,8 @@ export default function App() {
   const segJobRef = useRef<number>(0);
   const rawNeuralScoreRef = useRef<Uint8Array | null>(null);
   const classicalScoreRef = useRef<Uint8Array | null>(null);
+  const samEncodedRef = useRef<SamEncodedImage | null>(null);
+  const samJobRef = useRef<number>(0);
   const baseStatusRef = useRef<string>('');
 
   // Subscribe to U²-Netp local AI loader & warm up quietly in background so first photo runs in ~250 ms!
@@ -217,29 +234,34 @@ export default function App() {
     Math.min(1.25, (Number.isFinite(measuredBarMm) && measuredBarMm > 0 ? measuredBarMm : 100) / 100)
   );
 
-  // Run U²-Netp + Guided Filter asynchronously on a rectified workspace with race-condition safety
+  // Run U²-Netp (with optional 2-Pass Zoom HD + TTA Flip) + Guided Filter asynchronously
   const triggerNeuralOnWorkspace = (
     wsBase: RectifiedWorkspace,
     classicalMap: Uint8Array,
     heightMm: number,
     scale: number,
-    baseStatus: string
+    baseStatus: string,
+    refineZoom = neuralRefineZoom
   ) => {
     const jobId = ++segJobRef.current;
     setNeuralRunning(true);
     setNeuralMs(null);
-    void runNeuralSegmentation(wsBase.roiData, wsBase.pxPerMm)
-      .then(({ neuralScoreMap, elapsedMs }) => {
+    void runNeuralSegmentation(wsBase.roiData, wsBase.pxPerMm, {
+      refineZoom,
+      ttaFlip: refineZoom,
+    })
+      .then(({ neuralScoreMap, elapsedMs, zoomCount }) => {
         if (segJobRef.current !== jobId) return;
         rawNeuralScoreRef.current = neuralScoreMap;
-        const neuralWs = applyNeuralScoreToWorkspace(wsBase, neuralScoreMap, classicalMap);
+        const neuralWs = applyNeuralScoreToWorkspace(wsBase, neuralScoreMap, classicalMap, true);
         setWorkspace(neuralWs);
         setThreshold(neuralWs.defaultThreshold);
         const extracted = extractToolsFromWorkspace(neuralWs, heightMm, parallaxRatio, 0.55, scale, contourMode);
         setScannedTools(extracted);
         setPlateTools(extracted);
         setNeuralMs(elapsedMs);
-        setStatusMsg(`${baseStatus} · IA U²-Net ${elapsedMs} ms`);
+        const tag = zoomCount > 0 ? 'IA U²-Net 2×' : 'IA U²-Net';
+        setStatusMsg(`${baseStatus} · ${tag} ${elapsedMs} ms`);
       })
       .catch(() => {
         // Gracefully stay on the already-rendered classical contour if WASM is blocked
@@ -249,7 +271,90 @@ export default function App() {
       });
   };
 
-  // Process an HTMLCanvasElement through full ArUco + pose + neural/classical segmentation pipeline
+  // Encode current ROI once with SlimSAM-77 (13.8 MB Apache-2.0, cached offline) and decode any tap points!
+  const ensureSamEncodedAndDecode = async (
+    wsTarget: RectifiedWorkspace,
+    pts: SamPoint[],
+    choice: 'auto' | 0 | 1 | 2,
+    heightMm = objectHeightMm,
+    scale = paperScale
+  ) => {
+    const myJob = ++samJobRef.current;
+    try {
+      let enc = samEncodedRef.current;
+      if (!enc || enc.roiW !== wsTarget.roiData.width || enc.roiH !== wsTarget.roiData.height) {
+        setSamState(samState === 'idle' ? 'downloading' : 'encoding');
+        enc = await encodeSamImage(wsTarget.roiData);
+        if (samJobRef.current !== myJob) return;
+        samEncodedRef.current = enc;
+      }
+      setSamState('ready');
+      if (pts.length === 0) return;
+
+      const dec = await decodeSamPoints(enc, pts, wsTarget.roiData, wsTarget.pxPerMm, choice);
+      if (samJobRef.current !== myJob) return;
+      setSamSelectedMask(dec.selectedMaskIdx);
+      setSamMaskStats(dec.maskStats);
+      setSamMs(dec.decodeMs);
+      const classicalMap = classicalScoreRef.current ?? wsTarget.scoreMap;
+      const samWs = applyNeuralScoreToWorkspace(wsTarget, dec.samScoreMap, classicalMap, false);
+      setWorkspace(samWs);
+      setThreshold(samWs.defaultThreshold);
+      const extracted = extractToolsFromWorkspace(samWs, heightMm, parallaxRatio, 0.55, scale, contourMode);
+      setScannedTools(extracted);
+      setPlateTools(extracted);
+      if (baseStatusRef.current) {
+        setStatusMsg(`${baseStatusRef.current} · SlimSAM ${dec.decodeMs} ms`);
+      }
+    } catch (e) {
+      if (samJobRef.current === myJob) {
+        setSamState('error');
+        setErrorMsg(e instanceof Error ? e.message : 'Error cargando SlimSAM');
+      }
+    }
+  };
+
+  const handleSamPointAdd = (pt: SamPoint) => {
+    if (!workspace) return;
+    const nextPts = [...samPoints, pt];
+    setSamPoints(nextPts);
+    void ensureSamEncodedAndDecode(workspace, nextPts, samMaskChoice);
+  };
+
+  const handleSamUndo = () => {
+    if (!workspace || samPoints.length === 0) return;
+    const nextPts = samPoints.slice(0, -1);
+    setSamPoints(nextPts);
+    if (nextPts.length > 0) {
+      void ensureSamEncodedAndDecode(workspace, nextPts, samMaskChoice);
+    }
+  };
+
+  const handleSamClear = () => {
+    setSamPoints([]);
+    setSamMaskStats([]);
+    setSamMs(null);
+  };
+
+  const handleSamAutoCenter = () => {
+    if (!workspace) return;
+    const pt: SamPoint = {
+      x: Math.round(workspace.roiData.width / 2),
+      y: Math.round(workspace.roiData.height / 2),
+      label: 1,
+    };
+    const nextPts = [pt];
+    setSamPoints(nextPts);
+    void ensureSamEncodedAndDecode(workspace, nextPts, samMaskChoice);
+  };
+
+  const handleSamMaskChoiceChange = (nextChoice: 'auto' | 0 | 1 | 2) => {
+    setSamMaskChoice(nextChoice);
+    if (!workspace || samPoints.length === 0) return;
+    void ensureSamEncodedAndDecode(workspace, samPoints, nextChoice);
+  };
+
+  // Process an HTMLCanvasElement through full ArUco + pose + neural/SAM/classical segmentation pipeline
   const runCalibrationOnCanvas = (
     srcCanvas: HTMLCanvasElement,
     defaultH = objectHeightMm,
@@ -263,6 +368,10 @@ export default function App() {
       const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode, shadowRejection, edgeAssist);
       classicalScoreRef.current = ws.scoreMap;
       rawNeuralScoreRef.current = null;
+      samEncodedRef.current = null;
+      setSamPoints([]);
+      setSamMaskStats([]);
+      setSamMs(null);
       setWorkspace(ws);
       setThreshold(ws.defaultThreshold);
       const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s, contourMode);
@@ -280,18 +389,25 @@ export default function App() {
       }
       if (segEngine === 'neural') {
         triggerNeuralOnWorkspace(ws, ws.scoreMap, defaultH, s, baseStatus);
+      } else if (segEngine === 'sam') {
+        setBrushMode('sam_add');
+        void ensureSamEncodedAndDecode(ws, [], samMaskChoice, defaultH, s);
       }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error procesando imagen');
     }
   };
 
-  // Toggle between Neural AI (U²-Netp + Guided Filter) and Classic engine live without re-uploading!
-  const handleSegEngineChange = (nextEngine: 'neural' | 'classic') => {
+  // Toggle between Neural Auto (U²-Net 2x), Magic-Tap SlimSAM, and Classic engine live without re-uploading!
+  const handleSegEngineChange = (nextEngine: 'neural' | 'sam' | 'classic') => {
     setSegEngine(nextEngine);
+    if (nextEngine !== 'sam' && (brushMode === 'sam_add' || brushMode === 'sam_remove')) {
+      setBrushMode('none');
+    }
     if (!workspace) return;
     if (nextEngine === 'classic') {
       segJobRef.current++;
+      samJobRef.current++;
       setNeuralRunning(false);
       const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, workspace.shadowSamples, edgeAssist);
       classicalScoreRef.current = updatedWs.scoreMap;
@@ -303,18 +419,38 @@ export default function App() {
       if (baseStatusRef.current) setStatusMsg(baseStatusRef.current);
       return;
     }
-    // Switch to Neural AI: reuse cached neural matte if already computed for this photo, or run it now!
+    if (nextEngine === 'sam') {
+      segJobRef.current++;
+      setNeuralRunning(false);
+      if (activeView === '3d' || activeView === 'layout') setActiveView('split');
+      setBrushMode('sam_add');
+      void ensureSamEncodedAndDecode(workspace, samPoints, samMaskChoice);
+      return;
+    }
+    // Switch to Neural AI (U²-Net 2x)
     const classicalMap = classicalScoreRef.current ?? workspace.scoreMap;
     if (rawNeuralScoreRef.current && rawNeuralScoreRef.current.length === workspace.roiData.width * workspace.roiData.height) {
-      const neuralWs = applyNeuralScoreToWorkspace(workspace, rawNeuralScoreRef.current, classicalMap);
+      const neuralWs = applyNeuralScoreToWorkspace(workspace, rawNeuralScoreRef.current, classicalMap, true);
       setWorkspace(neuralWs);
       setThreshold(neuralWs.defaultThreshold);
       const extracted = extractToolsFromWorkspace(neuralWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
       setScannedTools(extracted);
       setPlateTools(extracted);
-      if (baseStatusRef.current && neuralMs != null) setStatusMsg(`${baseStatusRef.current} · IA U²-Net ${neuralMs} ms`);
+      if (baseStatusRef.current && neuralMs != null) {
+        setStatusMsg(`${baseStatusRef.current} · ${neuralRefineZoom ? 'IA U²-Net 2×' : 'IA U²-Net'} ${neuralMs} ms`);
+      }
     } else {
       triggerNeuralOnWorkspace(workspace, classicalMap, objectHeightMm, paperScale, baseStatusRef.current || statusMsg);
+    }
+  };
+
+  // Toggle 2-Pass Crop-and-Refine Zoom HD + TTA Flip live
+  const handleNeuralRefineZoomToggle = (nextZoom: boolean) => {
+    setNeuralRefineZoom(nextZoom);
+    rawNeuralScoreRef.current = null;
+    if (workspace && segEngine === 'neural') {
+      const classicalMap = classicalScoreRef.current ?? workspace.scoreMap;
+      triggerNeuralOnWorkspace(workspace, classicalMap, objectHeightMm, paperScale, baseStatusRef.current || statusMsg, nextZoom);
     }
   };
 
@@ -830,6 +966,23 @@ export default function App() {
                 </span>
               </div>
               <p className="mt-1.5 text-[10px] leading-relaxed text-stone-400">{t.barHint}</p>
+              {workspace?.detectedPaperScale &&
+                Math.abs(workspace.detectedPaperScale.barMm - measuredBarMm) >= 0.5 && (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                    <span>
+                      {t.autoScaleDetected}{' '}
+                      <strong className="font-mono text-amber-100">
+                        {workspace.detectedPaperScale.barMm.toFixed(1)} mm
+                      </strong>
+                    </span>
+                    <button
+                      onClick={() => handleMeasuredBarChange(workspace.detectedPaperScale!.barMm.toFixed(1))}
+                      className="rounded bg-amber-500 px-2 py-0.5 font-semibold text-stone-950 hover:bg-amber-400 cursor-pointer"
+                    >
+                      {t.applyBtn}
+                    </button>
+                  </div>
+                )}
             </div>
 
             {statusMsg && (
@@ -909,31 +1062,41 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Neural AI (U²-Netp local 4.6 MB) vs Classic Engine selector + Shadow tools */}
+              {/* 3-Engine Selector: U²-Net 2x Auto vs Interactive SlimSAM Magic-Tap vs Classic */}
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="flex items-center gap-1.5 font-semibold text-emerald-200">
                     <Cpu className="h-3.5 w-3.5 text-emerald-400" />
                     {t.segEngineLabel}
                   </span>
-                  <span className="font-mono text-[10px] text-emerald-300/90">
-                    {neuralRunning
-                      ? t.aiRunning
-                      : neuralState === 'loading'
-                        ? t.aiLoadingModel
-                        : neuralState === 'ready'
-                          ? neuralMs != null && segEngine === 'neural'
-                            ? `${neuralMs} ms`
-                            : t.aiReady
-                          : neuralState === 'error'
-                            ? t.aiFallback
-                            : 'U²-Net 4.6 MB'}
+                  <span className="font-mono text-[10px] text-emerald-300/90 truncate">
+                    {segEngine === 'sam'
+                      ? samState === 'downloading'
+                        ? t.samDownloading
+                        : samState === 'encoding'
+                          ? t.samEncoding
+                          : samMs != null
+                            ? `SAM ${samMs} ms`
+                            : samState === 'ready'
+                              ? t.samReady
+                              : 'SlimSAM 13.8 MB'
+                      : neuralRunning
+                        ? t.aiRunning
+                        : neuralState === 'loading'
+                          ? t.aiLoadingModel
+                          : neuralState === 'ready'
+                            ? neuralMs != null && segEngine === 'neural'
+                              ? `${neuralMs} ms`
+                              : t.aiReady
+                            : neuralState === 'error'
+                              ? t.aiFallback
+                              : 'U²-Net 4.4 MB'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-1 text-[11px]">
+                <div className="grid grid-cols-3 gap-1 text-[11px]">
                   <button
                     onClick={() => handleSegEngineChange('neural')}
-                    className={`rounded-md py-1.5 px-2 border font-medium cursor-pointer ${
+                    className={`rounded-md py-1.5 px-1.5 border font-medium cursor-pointer ${
                       segEngine === 'neural'
                         ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
                         : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
@@ -942,8 +1105,18 @@ export default function App() {
                     {t.segNeural}
                   </button>
                   <button
+                    onClick={() => handleSegEngineChange('sam')}
+                    className={`rounded-md py-1.5 px-1.5 border font-medium cursor-pointer ${
+                      segEngine === 'sam'
+                        ? 'border-violet-400/80 bg-violet-500/25 text-violet-100'
+                        : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    {t.segSam}
+                  </button>
+                  <button
                     onClick={() => handleSegEngineChange('classic')}
-                    className={`rounded-md py-1.5 px-2 border font-medium cursor-pointer ${
+                    className={`rounded-md py-1.5 px-1.5 border font-medium cursor-pointer ${
                       segEngine === 'classic'
                         ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
                         : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
@@ -952,6 +1125,95 @@ export default function App() {
                     {t.segClassic}
                   </button>
                 </div>
+
+                {segEngine === 'neural' && (
+                  <label className="flex items-center justify-between gap-2 text-[11px] text-emerald-100/90 cursor-pointer">
+                    <span>{t.zoomTtaLabel}</span>
+                    <input
+                      type="checkbox"
+                      checked={neuralRefineZoom}
+                      onChange={(e) => handleNeuralRefineZoomToggle(e.target.checked)}
+                    />
+                  </label>
+                )}
+
+                {segEngine === 'sam' && (
+                  <div className="space-y-2 rounded-md border border-violet-500/30 bg-violet-950/30 p-2">
+                    <div className="grid grid-cols-3 gap-1 text-[11px]">
+                      <button
+                        disabled={!workspace}
+                        onClick={() => setBrushMode(brushMode === 'sam_add' ? 'none' : 'sam_add')}
+                        className={`rounded py-1 border font-semibold cursor-pointer disabled:opacity-40 ${
+                          brushMode === 'sam_add'
+                            ? 'border-emerald-400 bg-emerald-500 text-stone-950'
+                            : 'border-emerald-500/40 bg-stone-950 text-emerald-300'
+                        }`}
+                      >
+                        {t.samAddBtn}
+                      </button>
+                      <button
+                        disabled={!workspace}
+                        onClick={() => setBrushMode(brushMode === 'sam_remove' ? 'none' : 'sam_remove')}
+                        className={`rounded py-1 border font-semibold cursor-pointer disabled:opacity-40 ${
+                          brushMode === 'sam_remove'
+                            ? 'border-red-400 bg-red-500 text-white'
+                            : 'border-red-500/40 bg-stone-950 text-red-300'
+                        }`}
+                      >
+                        {t.samRemoveBtn}
+                      </button>
+                      <button
+                        disabled={!workspace}
+                        onClick={handleSamAutoCenter}
+                        className="rounded py-1 border border-violet-500/40 bg-stone-950 text-violet-200 hover:bg-violet-900/40 cursor-pointer disabled:opacity-40"
+                      >
+                        {t.samAutoCenter}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
+                      <span className="text-stone-400">{t.samLevelLabel}</span>
+                      <div className="flex gap-1">
+                        {(['auto', 0, 1, 2] as const).map((lv) => (
+                          <button
+                            key={String(lv)}
+                            disabled={!workspace || samPoints.length === 0}
+                            onClick={() => handleSamMaskChoiceChange(lv)}
+                            className={`rounded px-1.5 py-0.5 border font-mono cursor-pointer disabled:opacity-40 ${
+                              samMaskChoice === lv
+                                ? 'border-violet-400 bg-violet-500/30 text-violet-100 font-semibold'
+                                : 'border-stone-700 bg-stone-950 text-stone-400'
+                            }`}
+                          >
+                            {lv === 'auto' ? 'Auto' : `N${lv + 1}`}
+                            {lv !== 'auto' && samMaskChoice === 'auto' && samSelectedMask === lv ? '•' : ''}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex gap-1 ml-auto">
+                        <button
+                          disabled={samPoints.length === 0}
+                          onClick={handleSamUndo}
+                          className="rounded border border-stone-700 bg-stone-950 px-1.5 py-0.5 text-stone-300 hover:text-white cursor-pointer disabled:opacity-40"
+                        >
+                          {t.samUndo}
+                        </button>
+                        <button
+                          disabled={samPoints.length === 0}
+                          onClick={handleSamClear}
+                          className="rounded border border-stone-700 bg-stone-950 px-1.5 py-0.5 text-stone-300 hover:text-white cursor-pointer disabled:opacity-40"
+                        >
+                          {t.samClear}
+                        </button>
+                      </div>
+                    </div>
+                    {samMaskStats.length === 3 && (
+                      <div className="font-mono text-[9px] text-violet-200/80">
+                        N1:{samMaskStats[0].areaPct.toFixed(0)}% · N2:{samMaskStats[1].areaPct.toFixed(0)}% · N3:{samMaskStats[2].areaPct.toFixed(0)}%
+                      </div>
+                    )}
+                    <p className="text-[10px] text-violet-200/80 leading-snug">{t.samHint}</p>
+                  </div>
+                )}
 
                 {segEngine === 'classic' && (
                   <>
@@ -1081,7 +1343,10 @@ export default function App() {
                   </button>
                 </div>
               </div>
-              {brushMode !== 'none' && brushMode !== 'sample_shadow' && (
+              {brushMode !== 'none' &&
+                brushMode !== 'sample_shadow' &&
+                brushMode !== 'sam_add' &&
+                brushMode !== 'sam_remove' && (
                 <div className="flex items-center gap-2 text-[11px] text-stone-400">
                   <span>{t.brushRadius}</span>
                   <input
@@ -1240,6 +1505,19 @@ export default function App() {
                     onChange={(e) => setBinCfg((c) => ({ ...c, fingerNotches: e.target.checked }))}
                   />
                   <span>{t.fingerNotches}</span>
+                </label>
+                <label className="flex items-center gap-2 rounded border border-stone-800 bg-stone-950/60 px-2.5 py-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={binCfg.keepIslands}
+                    onChange={(e) => setBinCfg((c) => ({ ...c, keepIslands: e.target.checked }))}
+                  />
+                  <span>
+                    {t.keepIslands}
+                    {plateTools.some((pt) => pt.holePolygonsMm && pt.holePolygonsMm.length > 0)
+                      ? ` (${plateTools.reduce((a, pt) => a + (pt.holePolygonsMm?.length ?? 0), 0)})`
+                      : ''}
+                  </span>
                 </label>
                 {binCfg.mode === 'gridfinity' && (
                   <>
@@ -1775,10 +2053,13 @@ export default function App() {
                     brushMode={brushMode}
                     brushRadiusMm={brushRadiusMm}
                     showFingerNotches={binCfg.fingerNotches}
+                    showIslands={binCfg.keepIslands}
+                    samPoints={segEngine === 'sam' ? samPoints : []}
                     paperScale={paperScale}
                     lang={lang}
                     onMaskStrokeEnd={handleMaskStrokeEnd}
                     onPickShadowPixel={handlePickShadowPixel}
+                    onSamPoint={handleSamPointAdd}
                   />
                 ) : (
                   <PlateLayoutEditor2D

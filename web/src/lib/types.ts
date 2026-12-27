@@ -16,6 +16,24 @@ export interface FingerNotch {
   radius: number;
 }
 
+export interface SamPoint {
+  /** ROI pixel x coordinate */
+  x: number;
+  /** ROI pixel y coordinate */
+  y: number;
+  /** 1 = include (green +), 0 = exclude (red -) */
+  label: 1 | 0;
+}
+
+export interface DetectedPaperScale {
+  /** Multiplicative scale factor (e.g. 0.977 when printer shrunk to 97.7%) */
+  scale: number;
+  /** Equivalent printed length of the 100 mm calibration bar */
+  barMm: number;
+  scaleX: number;
+  scaleY: number;
+}
+
 export interface ShadowSample {
   /** Normalized RGB chromaticity of the clicked shadow patch */
   nr: number;
@@ -60,6 +78,10 @@ export interface ToolTrace {
   basePolygonMm?: Point2D[];
   /** Final centered polygon in CAD XY coords (Y+ up) after smoothing/snap */
   polygonMm: Point2D[];
+  /** Optional raw interior hole polygons (e.g. scissor finger rings) in nominal sheet mm */
+  rawHoleSheetPolygonsMm?: Point2D[][];
+  /** Optional centered interior island polygons in CAD XY coords (for optional solid pillars inside rings!) */
+  holePolygonsMm?: Point2D[][];
   /** Centroid of corrected polygon in nominal sheet mm coordinates */
   sheetCentroidMm: Point2D;
   /** Offset & free rotation inside the multi-tool bin layout */
@@ -98,6 +120,7 @@ export interface BinConfig {
   screws: boolean;
   stackingLip: boolean;
   fingerNotches: boolean;
+  keepIslands: boolean; // Keep solid central pillars inside big holes (e.g. scissor finger rings, rolls)
   bonusPocket: boolean; // Auto-hollow unused deck space into a spare parts pocket (saves PLA!)
   shadowboardInlay: boolean;
   inlayThicknessMm: number;
