@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 web/node_modules/
 web/dist/
+web/public/ort/
 *.tsbuildinfo
 /out/
 .tmp_dl/

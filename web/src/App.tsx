@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Crop,
   Download,
   Eraser,
@@ -57,6 +58,13 @@ import {
   sampleShadowAtRoiPixel,
   thresholdAndCleanMask,
 } from './lib/vision';
+import {
+  applyNeuralScoreToWorkspace,
+  NeuralLoadState,
+  preloadNeuralModel,
+  runNeuralSegmentation,
+  subscribeNeuralLoadState,
+} from './lib/neuralSeg';
 import {
   buildBinaryStlBlob,
   buildCadInBrowser,
@@ -124,9 +132,13 @@ export default function App() {
   const [measuredBarInput, setMeasuredBarInput] = useState<string>('100');
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
+  const [segEngine, setSegEngine] = useState<'neural' | 'classic'>('neural');
+  const [neuralState, setNeuralState] = useState<NeuralLoadState>('idle');
+  const [neuralRunning, setNeuralRunning] = useState<boolean>(false);
+  const [neuralMs, setNeuralMs] = useState<number | null>(null);
   const [shadowRejection, setShadowRejection] = useState<number>(65);
   const [edgeAssist, setEdgeAssist] = useState<boolean>(false);
-  const [threshold, setThreshold] = useState<number>(58);
+  const [threshold, setThreshold] = useState<number>(128);
   const [objectHeightMm, setObjectHeightMm] = useState<number>(12);
   const [parallaxRatio, setParallaxRatio] = useState<number>(1.0);
   const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase' | 'sample_shadow'>('none');
@@ -167,6 +179,20 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const jsonImportRef = useRef<HTMLInputElement>(null);
+  const segJobRef = useRef<number>(0);
+  const rawNeuralScoreRef = useRef<Uint8Array | null>(null);
+  const classicalScoreRef = useRef<Uint8Array | null>(null);
+  const baseStatusRef = useRef<string>('');
+
+  // Subscribe to U²-Netp local AI loader & warm up quietly in background so first photo runs in ~250 ms!
+  useEffect(() => {
+    const unsub = subscribeNeuralLoadState(setNeuralState);
+    const timer = window.setTimeout(() => preloadNeuralModel(), 700);
+    return () => {
+      unsub();
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   const toggleLang = () => {
     const next: Lang = lang === 'es' ? 'en' : 'es';
@@ -191,7 +217,39 @@ export default function App() {
     Math.min(1.25, (Number.isFinite(measuredBarMm) && measuredBarMm > 0 ? measuredBarMm : 100) / 100)
   );
 
-  // Process an HTMLCanvasElement through full ArUco + pose + segmentation pipeline
+  // Run U²-Netp + Guided Filter asynchronously on a rectified workspace with race-condition safety
+  const triggerNeuralOnWorkspace = (
+    wsBase: RectifiedWorkspace,
+    classicalMap: Uint8Array,
+    heightMm: number,
+    scale: number,
+    baseStatus: string
+  ) => {
+    const jobId = ++segJobRef.current;
+    setNeuralRunning(true);
+    setNeuralMs(null);
+    void runNeuralSegmentation(wsBase.roiData, wsBase.pxPerMm)
+      .then(({ neuralScoreMap, elapsedMs }) => {
+        if (segJobRef.current !== jobId) return;
+        rawNeuralScoreRef.current = neuralScoreMap;
+        const neuralWs = applyNeuralScoreToWorkspace(wsBase, neuralScoreMap, classicalMap);
+        setWorkspace(neuralWs);
+        setThreshold(neuralWs.defaultThreshold);
+        const extracted = extractToolsFromWorkspace(neuralWs, heightMm, parallaxRatio, 0.55, scale, contourMode);
+        setScannedTools(extracted);
+        setPlateTools(extracted);
+        setNeuralMs(elapsedMs);
+        setStatusMsg(`${baseStatus} · IA U²-Net ${elapsedMs} ms`);
+      })
+      .catch(() => {
+        // Gracefully stay on the already-rendered classical contour if WASM is blocked
+      })
+      .finally(() => {
+        if (segJobRef.current === jobId) setNeuralRunning(false);
+      });
+  };
+
+  // Process an HTMLCanvasElement through full ArUco + pose + neural/classical segmentation pipeline
   const runCalibrationOnCanvas = (
     srcCanvas: HTMLCanvasElement,
     defaultH = objectHeightMm,
@@ -203,22 +261,60 @@ export default function App() {
     try {
       const s = scaleOverride ?? paperScale;
       const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode, shadowRejection, edgeAssist);
+      classicalScoreRef.current = ws.scoreMap;
+      rawNeuralScoreRef.current = null;
       setWorkspace(ws);
       setThreshold(ws.defaultThreshold);
       const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s, contourMode);
       setScannedTools(extracted);
       setPlateTools(extracted);
       const bgLabel = ws.resolvedBgMode === 'dark' ? (lang === 'es' ? 'fondo oscuro' : 'dark mat') : '';
-      setStatusMsg(
+      const baseStatus =
         ws.pose.mode === 'aruco'
           ? `${ws.pose.markersFound}/4 ArUco OK · Z=${Math.round(ws.pose.camZ * s)} mm (${ws.pose.tiltDeg.toFixed(1)}°)${bgLabel ? ` · ${bgLabel}` : ''}`
-          : `${lang === 'es' ? 'Esquinas manuales' : 'Manual corners'} (${paper})${bgLabel ? ` · ${bgLabel}` : ''}`
-      );
+          : `${lang === 'es' ? 'Esquinas manuales' : 'Manual corners'} (${paper})${bgLabel ? ` · ${bgLabel}` : ''}`;
+      baseStatusRef.current = baseStatus;
+      setStatusMsg(baseStatus);
       if (openCornersOnFail && !manualCornersPx && ws.pose.mode === 'manual_corners') {
         setShowCornerModal(true);
       }
+      if (segEngine === 'neural') {
+        triggerNeuralOnWorkspace(ws, ws.scoreMap, defaultH, s, baseStatus);
+      }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error procesando imagen');
+    }
+  };
+
+  // Toggle between Neural AI (U²-Netp + Guided Filter) and Classic engine live without re-uploading!
+  const handleSegEngineChange = (nextEngine: 'neural' | 'classic') => {
+    setSegEngine(nextEngine);
+    if (!workspace) return;
+    if (nextEngine === 'classic') {
+      segJobRef.current++;
+      setNeuralRunning(false);
+      const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, workspace.shadowSamples, edgeAssist);
+      classicalScoreRef.current = updatedWs.scoreMap;
+      setWorkspace(updatedWs);
+      setThreshold(updatedWs.defaultThreshold);
+      const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+      setScannedTools(extracted);
+      setPlateTools(extracted);
+      if (baseStatusRef.current) setStatusMsg(baseStatusRef.current);
+      return;
+    }
+    // Switch to Neural AI: reuse cached neural matte if already computed for this photo, or run it now!
+    const classicalMap = classicalScoreRef.current ?? workspace.scoreMap;
+    if (rawNeuralScoreRef.current && rawNeuralScoreRef.current.length === workspace.roiData.width * workspace.roiData.height) {
+      const neuralWs = applyNeuralScoreToWorkspace(workspace, rawNeuralScoreRef.current, classicalMap);
+      setWorkspace(neuralWs);
+      setThreshold(neuralWs.defaultThreshold);
+      const extracted = extractToolsFromWorkspace(neuralWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+      setScannedTools(extracted);
+      setPlateTools(extracted);
+      if (baseStatusRef.current && neuralMs != null) setStatusMsg(`${baseStatusRef.current} · IA U²-Net ${neuralMs} ms`);
+    } else {
+      triggerNeuralOnWorkspace(workspace, classicalMap, objectHeightMm, paperScale, baseStatusRef.current || statusMsg);
     }
   };
 
@@ -256,7 +352,12 @@ export default function App() {
   const handleBgModeChange = (nextBg: BgMode) => {
     setBgMode(nextBg);
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, nextBg, shadowRejection, workspace.shadowSamples, edgeAssist);
+    const classicalWs = rescoreWorkspaceBg(workspace, nextBg, shadowRejection, workspace.shadowSamples, edgeAssist);
+    classicalScoreRef.current = classicalWs.scoreMap;
+    const updatedWs =
+      segEngine === 'neural' && rawNeuralScoreRef.current
+        ? applyNeuralScoreToWorkspace(classicalWs, rawNeuralScoreRef.current, classicalWs.scoreMap)
+        : classicalWs;
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -293,7 +394,12 @@ export default function App() {
     if (!workspace) return;
     const sample = sampleShadowAtRoiPixel(workspace, px, py);
     const nextSamples = [...workspace.shadowSamples, sample];
-    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, nextSamples, edgeAssist);
+    const classicalWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, nextSamples, edgeAssist);
+    classicalScoreRef.current = classicalWs.scoreMap;
+    const updatedWs =
+      segEngine === 'neural' && rawNeuralScoreRef.current
+        ? applyNeuralScoreToWorkspace(classicalWs, rawNeuralScoreRef.current, classicalWs.scoreMap)
+        : classicalWs;
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -304,7 +410,12 @@ export default function App() {
 
   const handleClearShadowSamples = () => {
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, [], edgeAssist);
+    const classicalWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, [], edgeAssist);
+    classicalScoreRef.current = classicalWs.scoreMap;
+    const updatedWs =
+      segEngine === 'neural' && rawNeuralScoreRef.current
+        ? applyNeuralScoreToWorkspace(classicalWs, rawNeuralScoreRef.current, classicalWs.scoreMap)
+        : classicalWs;
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -798,31 +909,78 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Anti-Shadow Chromaticity Filter + Eyedropper */}
-              <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-2.5 space-y-2">
-                <div>
-                  <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="font-medium text-sky-200">{t.shadowFilter}</span>
-                    <span className="font-mono text-sky-300">{shadowRejection}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={shadowRejection}
-                    onChange={(e) => handleShadowRejectionChange(Number(e.target.value))}
-                    className="w-full"
-                  />
+              {/* Neural AI (U²-Netp local 4.6 MB) vs Classic Engine selector + Shadow tools */}
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="flex items-center gap-1.5 font-semibold text-emerald-200">
+                    <Cpu className="h-3.5 w-3.5 text-emerald-400" />
+                    {t.segEngineLabel}
+                  </span>
+                  <span className="font-mono text-[10px] text-emerald-300/90">
+                    {neuralRunning
+                      ? t.aiRunning
+                      : neuralState === 'loading'
+                        ? t.aiLoadingModel
+                        : neuralState === 'ready'
+                          ? neuralMs != null && segEngine === 'neural'
+                            ? `${neuralMs} ms`
+                            : t.aiReady
+                          : neuralState === 'error'
+                            ? t.aiFallback
+                            : 'U²-Net 4.6 MB'}
+                  </span>
                 </div>
-                <label className="flex items-center justify-between gap-2 text-[11px] text-stone-200 cursor-pointer">
-                  <span>{t.edgeAssistLabel}</span>
-                  <input
-                    type="checkbox"
-                    checked={edgeAssist}
-                    onChange={(e) => handleEdgeAssistChange(e.target.checked)}
-                  />
-                </label>
+                <div className="grid grid-cols-2 gap-1 text-[11px]">
+                  <button
+                    onClick={() => handleSegEngineChange('neural')}
+                    className={`rounded-md py-1.5 px-2 border font-medium cursor-pointer ${
+                      segEngine === 'neural'
+                        ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                        : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    {t.segNeural}
+                  </button>
+                  <button
+                    onClick={() => handleSegEngineChange('classic')}
+                    className={`rounded-md py-1.5 px-2 border font-medium cursor-pointer ${
+                      segEngine === 'classic'
+                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                        : 'border-stone-800 bg-stone-950 text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    {t.segClassic}
+                  </button>
+                </div>
+
+                {segEngine === 'classic' && (
+                  <>
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11px]">
+                        <span className="font-medium text-sky-200">{t.shadowFilter}</span>
+                        <span className="font-mono text-sky-300">{shadowRejection}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={shadowRejection}
+                        onChange={(e) => handleShadowRejectionChange(Number(e.target.value))}
+                        className="w-full"
+                      />
+                    </div>
+                    <label className="flex items-center justify-between gap-2 text-[11px] text-stone-200 cursor-pointer">
+                      <span>{t.edgeAssistLabel}</span>
+                      <input
+                        type="checkbox"
+                        checked={edgeAssist}
+                        onChange={(e) => handleEdgeAssistChange(e.target.checked)}
+                      />
+                    </label>
+                  </>
+                )}
+
                 <div className="flex items-center gap-1.5">
                   <button
                     disabled={!workspace}
@@ -860,7 +1018,7 @@ export default function App() {
                 <input
                   type="range"
                   min={22}
-                  max={180}
+                  max={235}
                   value={threshold}
                   disabled={!workspace}
                   onChange={(e) => handleThresholdChange(Number(e.target.value))}

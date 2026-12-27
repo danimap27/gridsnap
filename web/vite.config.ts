@@ -6,7 +6,7 @@ export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   optimizeDeps: {
-    exclude: ['manifold-3d'],
+    exclude: ['manifold-3d', 'onnxruntime-web', 'onnxruntime-web/wasm'],
   },
   build: {
     target: 'esnext',
