@@ -475,17 +475,25 @@ function warpImageToSheet(
 }
 
 /**
- * Scale-Invariant Canny-style Hysteresis Sharp-Edge Closure + Interior Fill!
- * Runs at fixed physical resolution (~2.0 px/mm, i.e., 0.5 mm/px) so Sobel gradients measure
- * true physical contrast per millimeter — detecting WHITE and PASTEL tools (white Anker charger,
- * rose-gold Logitech mouse) on white paper in <6 ms while ignoring soft cast shadows completely!
+ * Scale-Invariant (2.0 px/mm) Unified Sharp-Edge Closure + Border-Touching Seal + Region-Level Shadow Filter!
+ *
+ * Solves ALL hard real-world tool photography cases simultaneously without distorting colored tools:
+ *  1. Border-touching tools (scissors blade tip, PS5 DualSense, TV remote touching ROI edge): seals the
+ *     contact span along the border so flood-fill never leaks into the blade or controller!
+ *  2. Bi-color tools (PS5 DualSense black body + white grips; Milan green handles + white polka-dot blades):
+ *     unions `colorDark` with sharp edges so white parts attached to dark/colored parts close seamlessly!
+ *  3. Matte curved pastel tools (Logitech rose-gold mouse) & pure-white tools (Anker charger):
+ *     validates each extra region by physical interior brightness (`p50L`), internal texture (`medMag`),
+ *     and outer physical rim sharpness (`rimMag65`), cleanly dropping blurry cast shadows on white paper!
  */
 function buildSharpEdgeClosedMask(
   roi: ImageData,
   pxPerMm: number,
   shadowRejection: number,
-  strictMode = false,
-  bgPlane?: { meanL: number; mx: number; my: number; slopeX: number; slopeY: number }
+  scoreMap: Uint8Array,
+  defaultThreshold: number,
+  forceGentle: boolean,
+  bgPlane: { meanL: number; mx: number; my: number; slopeX: number; slopeY: number }
 ): Uint8Array {
   const { width: W, height: H, data } = roi;
   const targetPxPerMm = 2.0;
@@ -494,22 +502,26 @@ function buildSharpEdgeClosedMask(
   const sh = Math.max(32, Math.round(H / ds));
   const sN = sw * sh;
 
-  // 1. Box-average downsample RGB into fixed 2.0 px/mm buffers (suppresses sensor noise & paper grain!)
+  // 1. Box-average downsample RGB + color/dark foreground mask into fixed 2.0 px/mm buffers
   const rRaw = new Float32Array(sN);
   const gRaw = new Float32Array(sN);
   const bRaw = new Float32Array(sN);
+  const cdInit = new Uint8Array(sN);
   for (let sy = 0; sy < sh; sy++) {
     const y0 = Math.floor(sy * ds);
     const y1 = Math.min(H, Math.max(y0 + 1, Math.floor((sy + 1) * ds)));
     for (let sx = 0; sx < sw; sx++) {
       const x0 = Math.floor(sx * ds);
       const x1 = Math.min(W, Math.max(x0 + 1, Math.floor((sx + 1) * ds)));
-      let sr = 0, sg = 0, sb = 0, c = 0;
+      let sr = 0, sg = 0, sb = 0, fg = 0, c = 0;
       for (let y = y0; y < y1; y++) {
         const row = y * W;
         for (let x = x0; x < x1; x++) {
-          const idx = (row + x) * 4;
-          sr += data[idx]; sg += data[idx + 1]; sb += data[idx + 2]; c++;
+          const pIdx = row + x;
+          const idx = pIdx * 4;
+          sr += data[idx]; sg += data[idx + 1]; sb += data[idx + 2];
+          if (scoreMap[pIdx] >= defaultThreshold) fg++;
+          c++;
         }
       }
       const inv = 1 / Math.max(1, c);
@@ -517,8 +529,44 @@ function buildSharpEdgeClosedMask(
       rRaw[sp] = sr * inv;
       gRaw[sp] = sg * inv;
       bRaw[sp] = sb * inv;
+      cdInit[sp] = fg * 2 >= c ? 1 : 0;
     }
   }
+
+  // Separable box morphological helper on sw x sh binary masks
+  const morphBox = (src: Uint8Array, rad: number, isDilate: boolean): Uint8Array => {
+    const tmp = new Uint8Array(sN);
+    const out = new Uint8Array(sN);
+    const target = isDilate ? 1 : 0;
+    for (let y = 0; y < sh; y++) {
+      const row = y * sw;
+      for (let x = 0; x < sw; x++) {
+        let hit = 0;
+        const x0 = Math.max(0, x - rad), x1 = Math.min(sw - 1, x + rad);
+        for (let k = x0; k <= x1; k++) if (src[row + k] === target) { hit = 1; break; }
+        tmp[row + x] = isDilate ? hit : 1 - hit;
+      }
+    }
+    for (let y = 0; y < sh; y++) {
+      const y0 = Math.max(0, y - rad), y1 = Math.min(sh - 1, y + rad);
+      for (let x = 0; x < sw; x++) {
+        let hit = 0;
+        for (let k = y0; k <= y1; k++) if (tmp[k * sw + x] === target) { hit = 1; break; }
+        out[y * sw + x] = isDilate ? hit : 1 - hit;
+      }
+    }
+    return out;
+  };
+
+  // Clean downsampled color/dark foreground mask (open 1px + fill interior holes)
+  let cdSmall = morphBox(cdInit, 1, false);
+  cdSmall = morphBox(cdSmall, 1, true);
+  cdSmall = fillInteriorHoles(cdSmall, sw, sh);
+
+  let cdCount = 0;
+  for (let i = 0; i < sN; i++) if (cdSmall[i]) cdCount++;
+  const cdAreaMm2 = cdCount / (targetPxPerMm * targetPxPerMm);
+  const isPaleOnly = cdAreaMm2 < 350;
 
   // Light 3-tap Gaussian [1, 2, 1]/4 smooth at 2 px/mm
   const smooth3 = (src: Float32Array): Float32Array => {
@@ -542,12 +590,17 @@ function buildSharpEdgeClosedMask(
   const rB = smooth3(rRaw);
   const gB = smooth3(gRaw);
   const bB = smooth3(bRaw);
+  // Second light blur for 2 mm scale-space Sobel (captures smooth curved 3D white plastic rims like PS5 DualSense grips!)
+  const rB2 = smooth3(rB);
+  const gB2 = smooth3(gB);
+  const bB2 = smooth3(bB);
 
-  // 2. Multi-channel 3x3 Sobel gradient magnitude (max over R, G, B at fixed 2.0 px/mm)
+  // 2. Multi-scale multi-channel Sobel gradient magnitude (1 mm fine + 2 mm curved-rim scale) all the way to pad = 1!
   const mag = new Float32Array(sN);
-  const pad = 4;
+  const pad = 1;
   for (let y = pad; y < sh - pad; y++) {
     const row = y * sw;
+    const canWide = y >= 2 && y < sh - 2;
     for (let x = pad; x < sw - pad; x++) {
       const p = row + x;
       let maxM = 0;
@@ -562,17 +615,29 @@ function buildSharpEdgeClosedMask(
         const m = Math.hypot(gx, gy);
         if (m > maxM) maxM = m;
       }
+      if (canWide && x >= 2 && x < sw - 2) {
+        const sw2 = sw * 2;
+        for (const ch of [rB2, gB2, bB2]) {
+          const gx =
+            -ch[p - sw2 - 2] + ch[p - sw2 + 2] -
+            2 * ch[p - 2] + 2 * ch[p + 2] -
+            ch[p + sw2 - 2] + ch[p + sw2 + 2];
+          const gy =
+            -ch[p - sw2 - 2] - 2 * ch[p - sw2] - ch[p - sw2 + 2] +
+            ch[p + sw2 - 2] + 2 * ch[p + sw2] + ch[p + sw2 + 2];
+          const m2 = Math.hypot(gx, gy);
+          if (m2 > maxM) maxM = m2;
+        }
+      }
       mag[p] = maxM;
     }
   }
 
-  // 3. Hysteresis thresholding calibrated at 2.0 px/mm:
-  // - strictMode (always-on companion for colored handles + white/patterned/metallic blades like polka-dot scissors):
-  //   weakT >= 39 stays FAR above soft cast shadow gradients (<= 26), while crisp metallic/printed blades spike 65..250!
-  // - gentle mode (white Anker charger / pastel mouse fallback): catches subtle white-on-white rims!
+  // 3. Hysteresis thresholding at 2.0 px/mm
   const rej = Math.max(0, Math.min(100, shadowRejection)) / 100;
-  const strongT = strictMode ? 80 + rej * 24 : 34 + rej * 20;
-  const weakT = strictMode ? 54 + rej * 16 : 15 + rej * 9;
+  const gentle = forceGentle || isPaleOnly;
+  const strongT = gentle ? 38 + rej * 24 : 46 + rej * 24;
+  const weakT = gentle ? 18 + rej * 16 : 22 + rej * 18;
 
   const edges = new Uint8Array(sN);
   const qx = new Int32Array(sN);
@@ -606,64 +671,272 @@ function buildSharpEdgeClosedMask(
     }
   }
 
-  // 4. Bridge small perimeter gaps (rClose = 5 px = 2.5 mm) -> flood-fill -> erode back -> open thin shadow whiskers!
-  const morphBox = (src: Uint8Array, rad: number, isDilate: boolean): Uint8Array => {
-    const tmp = new Uint8Array(sN);
-    const out = new Uint8Array(sN);
-    const target = isDilate ? 1 : 0;
-    for (let y = 0; y < sh; y++) {
-      const row = y * sw;
-      for (let x = 0; x < sw; x++) {
-        let hit = 0;
-        const x0 = Math.max(0, x - rad), x1 = Math.min(sw - 1, x + rad);
-        for (let k = x0; k <= x1; k++) if (src[row + k] === target) { hit = 1; break; }
-        tmp[row + x] = isDilate ? hit : 1 - hit;
+  // Union with color/dark mask so white grips/blades attached to dark/colored bodies form closed loops!
+  for (let i = 0; i < sN; i++) {
+    if (cdSmall[i]) edges[i] = 1;
+  }
+
+  // 4. Seal border-touching tools (e.g., scissor blade tip, DualSense top, TV remote touching ROI edge!)
+  // Only bridges consecutive edge hits along a border separated by <= 110 px (55 mm), ignoring the 5 px corner margins
+  // so stray border noise NEVER bridges across empty white paper!
+  const maxSealGap = Math.round(55 * targetPxPerMm); // 110 px = 55 mm
+  const cornerSkip = 5;
+  const sealSpans = (hits: number[], onSeal: (a: number, b: number) => void) => {
+    if (hits.length < 2) return;
+    let runStart = hits[0];
+    let prev = hits[0];
+    for (let k = 1; k < hits.length; k++) {
+      const cur = hits[k];
+      if (cur - prev <= maxSealGap) {
+        prev = cur;
+      } else {
+        if (prev > runStart) onSeal(runStart, prev);
+        runStart = cur;
+        prev = cur;
       }
     }
-    for (let y = 0; y < sh; y++) {
-      const y0 = Math.max(0, y - rad), y1 = Math.min(sh - 1, y + rad);
-      for (let x = 0; x < sw; x++) {
-        let hit = 0;
-        for (let k = y0; k <= y1; k++) if (tmp[k * sw + x] === target) { hit = 1; break; }
-        out[y * sw + x] = isDilate ? hit : 1 - hit;
-      }
-    }
-    return out;
+    if (prev > runStart) onSeal(runStart, prev);
   };
+  // Top border
+  {
+    const hits: number[] = [];
+    for (let x = cornerSkip; x < sw - cornerSkip; x++) {
+      for (let y = 1; y <= Math.min(4, sh - 2); y++) {
+        if (edges[y * sw + x]) { hits.push(x); break; }
+      }
+    }
+    sealSpans(hits, (a, b) => {
+      if (b - a < sw * 0.80) {
+        for (let y = 0; y < Math.min(3, sh); y++) for (let x = a; x <= b; x++) edges[y * sw + x] = 1;
+      }
+    });
+  }
+  // Bottom border
+  {
+    const hits: number[] = [];
+    for (let x = cornerSkip; x < sw - cornerSkip; x++) {
+      for (let y = Math.max(1, sh - 5); y <= sh - 2; y++) {
+        if (edges[y * sw + x]) { hits.push(x); break; }
+      }
+    }
+    sealSpans(hits, (a, b) => {
+      if (b - a < sw * 0.80) {
+        for (let y = Math.max(0, sh - 3); y < sh; y++) for (let x = a; x <= b; x++) edges[y * sw + x] = 1;
+      }
+    });
+  }
+  // Left border
+  {
+    const hits: number[] = [];
+    for (let y = cornerSkip; y < sh - cornerSkip; y++) {
+      for (let x = 1; x <= Math.min(4, sw - 2); x++) {
+        if (edges[y * sw + x]) { hits.push(y); break; }
+      }
+    }
+    sealSpans(hits, (a, b) => {
+      if (b - a < sh * 0.80) {
+        for (let y = a; y <= b; y++) for (let x = 0; x < Math.min(3, sw); x++) edges[y * sw + x] = 1;
+      }
+    });
+  }
+  // Right border
+  {
+    const hits: number[] = [];
+    for (let y = cornerSkip; y < sh - cornerSkip; y++) {
+      for (let x = Math.max(1, sw - 5); x <= sw - 2; x++) {
+        if (edges[y * sw + x]) { hits.push(y); break; }
+      }
+    }
+    sealSpans(hits, (a, b) => {
+      if (b - a < sh * 0.80) {
+        for (let y = a; y <= b; y++) for (let x = Math.max(0, sw - 3); x < sw; x++) edges[y * sw + x] = 1;
+      }
+    });
+  }
 
-  // In strict mode use smaller rClose/rOpen (4px / 2px) so sharp pointed scissor tips stay intact & shadows stay excluded!
-  const rClose = strictMode ? 4 : 6;
-  const rOpen = strictMode ? 2 : 4;
+  // 5. Close small perimeter gaps -> flood-fill interiors -> erode back -> open thin shadow whiskers
+  const rClose = gentle ? 4 : 3;
+  const rOpen = 3;
   const closed = morphBox(edges, rClose, true);
-  let filledSmall = fillInteriorHoles(closed, sw, sh);
-  filledSmall = morphBox(filledSmall, rClose, false);
+  let edgeFilled = fillInteriorHoles(closed, sw, sh);
+  edgeFilled = morphBox(edgeFilled, rClose, false);
+  edgeFilled = morphBox(edgeFilled, rOpen, false);
+  edgeFilled = morphBox(edgeFilled, rOpen, true);
 
-  if (strictMode) {
-    // Reject dark gray cast-shadow interiors using the EXACT local illumination plane BEFORE morphological opening
-    // so any thin bright penumbra shell or contact-shadow tip is erased by morphBox(open), while solid white/patterned blades survive!
-    const meanL = bgPlane?.meanL ?? 210;
-    const mx = bgPlane?.mx ?? W * 0.5;
-    const my = bgPlane?.my ?? H * 0.5;
-    const slopeX = bgPlane?.slopeX ?? 0;
-    const slopeY = bgPlane?.slopeY ?? 0;
-    for (let sy = 0; sy < sh; sy++) {
-      const fy = (sy + 0.5) * ds;
-      const sRow = sy * sw;
-      for (let sx = 0; sx < sw; sx++) {
-        const i = sRow + sx;
-        if (!filledSmall[i]) continue;
-        const fx = (sx + 0.5) * ds;
-        const expectedL = Math.max(40, Math.min(255, meanL + slopeX * (fx - mx) + slopeY * (fy - my)));
-        const l = 0.299 * rRaw[i] + 0.587 * gRaw[i] + 0.114 * bRaw[i];
-        if (l < expectedL * 0.84 && mag[i] < 95) {
-          filledSmall[i] = 0;
+  // 6. Region-level physical validation of EXTRA regions outside colorDark!
+  // Keeps whole white/pastel/metallic/patterned regions intact (ZERO chewed wedges!) while dropping cast shadows!
+  let acceptedSmall: Uint8Array;
+  if (forceGentle) {
+    acceptedSmall = edgeFilled;
+  } else {
+    const cdDil = morphBox(cdSmall, 2, true);
+    const extraRaw = new Uint8Array(sN);
+    for (let i = 0; i < sN; i++) {
+      extraRaw[i] = edgeFilled[i] && !cdDil[i] ? 1 : 0;
+    }
+    let extraClean = morphBox(extraRaw, 1, false);
+    extraClean = morphBox(extraClean, 1, true);
+
+    const efErode = morphBox(edgeFilled, 2, false);
+    const efRim = new Uint8Array(sN);
+    for (let i = 0; i < sN; i++) {
+      efRim[i] = edgeFilled[i] && !efErode[i] ? 1 : 0;
+    }
+
+    const { meanL, mx, my, slopeX, slopeY } = bgPlane;
+    const labels = new Int32Array(sN);
+    const compPx = new Int32Array(sN);
+    acceptedSmall = new Uint8Array(sN);
+    let curLab = 0;
+
+    const percentile = (arr: number[], q: number): number => {
+      if (arr.length === 0) return 0;
+      arr.sort((a, b) => a - b);
+      const idx = Math.min(arr.length - 1, Math.max(0, Math.floor(q * (arr.length - 1))));
+      return arr[idx];
+    };
+
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const p0 = y * sw + x;
+        if (!extraClean[p0] || labels[p0]) continue;
+        curLab++;
+        let hq = 0, tq = 0;
+        qx[tq] = x; qy[tq] = y; tq++;
+        labels[p0] = curLab;
+        let minCx = x, maxCx = x, minCy = y, maxCy = y;
+
+        while (hq < tq) {
+          const cx = qx[hq], cy = qy[hq];
+          compPx[hq] = cy * sw + cx;
+          hq++;
+          if (cx < minCx) minCx = cx;
+          if (cx > maxCx) maxCx = cx;
+          if (cy < minCy) minCy = cy;
+          if (cy > maxCy) maxCy = cy;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= sh) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx;
+              if (nx < 0 || nx >= sw) continue;
+              const np = ny * sw + nx;
+              if (extraClean[np] && !labels[np]) {
+                labels[np] = curLab;
+                qx[tq] = nx; qy[tq] = ny; tq++;
+              }
+            }
+          }
+        }
+
+        const areaMm2 = tq / (targetPxPerMm * targetPxPerMm);
+        if (areaMm2 < 45) continue;
+
+        // Collect strictly interior pixels (eroded 2px from component edge, fallback 1px, fallback all)
+        const collectInner = (rad: number): number[] => {
+          const pts: number[] = [];
+          for (let k = 0; k < tq; k++) {
+            const p = compPx[k];
+            const py = (p / sw) | 0;
+            const px = p - py * sw;
+            let ok = true;
+            if (rad > 0) {
+              for (let dy = -rad; dy <= rad && ok; dy++) {
+                const ny = py + dy;
+                if (ny < 0 || ny >= sh) { ok = false; break; }
+                const nRow = ny * sw;
+                for (let dx = -rad; dx <= rad; dx++) {
+                  const nx = px + dx;
+                  if (nx < 0 || nx >= sw || labels[nRow + nx] !== curLab) { ok = false; break; }
+                }
+              }
+            }
+            if (ok) pts.push(p);
+          }
+          return pts;
+        };
+
+        let innerPts = collectInner(2);
+        if (innerPts.length < 15) innerPts = collectInner(1);
+        if (innerPts.length < 8) innerPts = collectInner(0);
+
+        const lRatios: number[] = [];
+        const mags: number[] = [];
+        for (const p of innerPts) {
+          const py = (p / sw) | 0;
+          const px = p - py * sw;
+          const fx = (px + 0.5) * ds;
+          const fy = (py + 0.5) * ds;
+          const expectedL = Math.max(40, Math.min(255, meanL + slopeX * (fx - mx) + slopeY * (fy - my)));
+          const l = 0.299 * rRaw[p] + 0.587 * gRaw[p] + 0.114 * bRaw[p];
+          lRatios.push(l / expectedL);
+          mags.push(mag[p]);
+        }
+        const p50L = percentile(lRatios, 0.5);
+        const medMag = percentile(mags, 0.5);
+
+        // Measure outer physical rim sharpness where this component meets the paper (outside colorDark!)
+        const rimMags: number[] = [];
+        const rx0 = Math.max(0, minCx - 2), rx1 = Math.min(sw - 1, maxCx + 2);
+        const ry0 = Math.max(0, minCy - 2), ry1 = Math.min(sh - 1, maxCy + 2);
+        for (let py = ry0; py <= ry1; py++) {
+          const row = py * sw;
+          for (let px = rx0; px <= rx1; px++) {
+            const p = row + px;
+            if (!efRim[p] || cdDil[p]) continue;
+            let touches = false;
+            for (let dy = -2; dy <= 2 && !touches; dy++) {
+              const ny = py + dy;
+              if (ny < 0 || ny >= sh) continue;
+              const nRow = ny * sw;
+              for (let dx = -2; dx <= 2; dx++) {
+                const nx = px + dx;
+                if (nx >= 0 && nx < sw && labels[nRow + nx] === curLab) { touches = true; break; }
+              }
+            }
+            if (touches) rimMags.push(mag[p]);
+          }
+        }
+        const rimMag65 = rimMags.length >= 6 ? percentile(rimMags, 0.65) : 0;
+
+        // Accept genuine physical tool surfaces:
+        //  (a) Large bright white/pastel plastic (Anker charger, DualSense white grip, bright mouse)
+        //  (b) Large high-texture patterned/metallic surface (Milan polka-dot scissor blade)
+        //  (c) Large matte curved plastic enclosed by a razor-sharp physical outer rim (rose-gold mouse shaded side)
+        //  (d) Smaller pure-white bright component brighter than paper (DualSense touchpad / corner)
+        const kept =
+          (areaMm2 >= 120 && (p50L >= 0.87 || medMag >= 55 || rimMag65 >= 78)) ||
+          (areaMm2 >= 65 && p50L >= 0.99);
+
+        if (kept) {
+          // Bridge back cleanly across the 2-3 px dilation gap into colorDark inside edgeFilled
+          const bx0 = Math.max(0, minCx - 3), bx1 = Math.min(sw - 1, maxCx + 3);
+          const by0 = Math.max(0, minCy - 3), by1 = Math.min(sh - 1, maxCy + 3);
+          for (let py = by0; py <= by1; py++) {
+            const row = py * sw;
+            for (let px = bx0; px <= bx1; px++) {
+              const p = row + px;
+              if (!edgeFilled[p]) continue;
+              for (let dy = -3; dy <= 3; dy++) {
+                const ny = py + dy;
+                if (ny < 0 || ny >= sh) continue;
+                const nRow = ny * sw;
+                for (let dx = -3; dx <= 3; dx++) {
+                  const nx = px + dx;
+                  if (nx >= 0 && nx < sw && labels[nRow + nx] === curLab) {
+                    acceptedSmall[p] = 1;
+                    dy = 4; // break outer
+                    break;
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
   }
-
-  filledSmall = morphBox(filledSmall, rOpen, false);
-  filledSmall = morphBox(filledSmall, rOpen, true);
 
   // Upsample cleanly back to full W x H ROI
   const full = new Uint8Array(W * H);
@@ -673,7 +946,7 @@ function buildSharpEdgeClosedMask(
     const dRow = y * W;
     for (let x = 0; x < W; x++) {
       const sx = Math.min(sw - 1, Math.floor(x / ds));
-      full[dRow + x] = filledSmall[sRow + sx];
+      full[dRow + x] = acceptedSmall[sRow + sx];
     }
   }
   return full;
@@ -880,43 +1153,19 @@ function buildScoreMap(
 
   const defaultThreshold = Math.max(44, Math.min(72, bestT));
 
-  // Dual-tier Sharp-Edge Closure:
-  // 1. Gentle mode (white/pastel objects like Anker charger or Logitech rose-gold mouse): auto-triggered when color mask
-  //    is empty (< 300 mm²) or a thin hollow rim (fillRatio < 0.28), or forced manually via `edgeAssist`.
-  // 2. Strict always-on mode (on white paper): captures high-contrast white/silver/patterned blades attached to colored handles
-  //    (like polka-dot white scissor blades!) while keeping thresholds high enough (> 39) to ignore soft cast shadows!
-  let useGentleEdges = edgeAssist;
-  if (!useGentleEdges && resolvedBgMode === 'light') {
-    let fgPx = 0, minX = W, maxX = -1, minY = H, maxY = -1;
-    for (let y = 0; y < H; y++) {
-      const row = y * W;
-      for (let x = 0; x < W; x++) {
-        if (scoreMap[row + x] >= defaultThreshold) {
-          fgPx++;
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    const areaMm2 = fgPx / (pxPerMm * pxPerMm);
-    const bboxPx = maxX > minX && maxY > minY ? (maxX - minX + 1) * (maxY - minY + 1) : 1;
-    const fillRatio = fgPx / bboxPx;
-    if (areaMm2 < 300 || (areaMm2 < 1200 && fillRatio < 0.28)) {
-      useGentleEdges = true;
-    }
-  }
-
-  if (useGentleEdges || resolvedBgMode === 'light') {
-    const strict = !useGentleEdges;
-    const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection, strict, {
-      meanL,
-      mx,
-      my,
-      slopeX,
-      slopeY,
-    });
+  // Unified scale-invariant sharp-edge closure + border-touch seal + region-level shadow classifier:
+  // Handles pure white (Anker), bi-color (PS5 DualSense, polka-dot Milan scissors), pastel (rose-gold mouse),
+  // and border-touching tools while keeping colored tools (blue clothespin) 100% shadow-free!
+  if (edgeAssist || resolvedBgMode === 'light') {
+    const edgeMask = buildSharpEdgeClosedMask(
+      roi,
+      pxPerMm,
+      shadowRejection,
+      scoreMap,
+      defaultThreshold,
+      edgeAssist,
+      { meanL, mx, my, slopeX, slopeY }
+    );
     for (let i = 0; i < W * H; i++) {
       if (edgeMask[i] && scoreMap[i] < 135) {
         scoreMap[i] = 135;
