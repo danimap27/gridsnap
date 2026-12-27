@@ -111,16 +111,49 @@ export function applyParallaxToPolygon(
   return { corrected, maxShiftMm: maxShift };
 }
 
-/** Compute automatic PCA opposing finger scoops around centroid perpendicular to major axis. */
-export function computeAutoFingerNotches(polyCenteredMm: Point2D[], radiusMm = 11): FingerNotch[] {
-  if (polyCenteredMm.length < 3) return [];
+/**
+ * Compute automatic PCA opposing finger scoops using TRUE area-weighted centroid (Green's theorem)
+ * + uniformly resampled boundary (so dense vertices on one edge NEVER skew the center!)
+ * + guaranteed overlap into the cavity wall (so scoops NEVER float detached on asymmetric tools like scissors!).
+ */
+export function computeAutoFingerNotches(polyCenteredMm: Point2D[], radiusMm = 10.5): FingerNotch[] {
+  const n = polyCenteredMm.length;
+  if (n < 3) return [];
+
+  // 1. Area-weighted shoelace centroid (immune to uneven vertex density on straight vs curved walls!)
+  let area2 = 0, cxSum = 0, cySum = 0;
+  for (let i = 0; i < n; i++) {
+    const a = polyCenteredMm[i];
+    const b = polyCenteredMm[(i + 1) % n];
+    const cr = a.x * b.y - b.x * a.y;
+    area2 += cr;
+    cxSum += (a.x + b.x) * cr;
+    cySum += (a.y + b.y) * cr;
+  }
   let cx = 0, cy = 0;
-  for (const p of polyCenteredMm) { cx += p.x; cy += p.y; }
-  cx /= polyCenteredMm.length;
-  cy /= polyCenteredMm.length;
+  if (Math.abs(area2) > 1e-4) {
+    cx = cxSum / (3 * area2);
+    cy = cySum / (3 * area2);
+  } else {
+    for (const p of polyCenteredMm) { cx += p.x; cy += p.y; }
+    cx /= n; cy /= n;
+  }
+
+  // 2. Resample perimeter uniformly (~2 mm spacing) for unbiased PCA axes & exact cross-section measurements
+  const resampled: Point2D[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = polyCenteredMm[i];
+    const b = polyCenteredMm[(i + 1) % n];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.round(segLen / 2.0));
+    for (let k = 0; k < steps; k++) {
+      const u = k / steps;
+      resampled.push({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u });
+    }
+  }
 
   let cxx = 0, cxy = 0, cyy = 0;
-  for (const p of polyCenteredMm) {
+  for (const p of resampled) {
     const dx = p.x - cx, dy = p.y - cy;
     cxx += dx * dx; cxy += dx * dy; cyy += dy * dy;
   }
@@ -128,25 +161,24 @@ export function computeAutoFingerNotches(polyCenteredMm: Point2D[], radiusMm = 1
   const majX = Math.cos(theta), majY = Math.sin(theta);
   const minX = -majY, minY = majX;
 
-  let minMaj = Infinity, maxMaj = -Infinity;
-  for (const p of polyCenteredMm) {
-    const pm = (p.x - cx) * majX + (p.y - cy) * majY;
-    if (pm < minMaj) minMaj = pm;
-    if (pm > maxMaj) maxMaj = pm;
-  }
-  const majSpan = Math.max(maxMaj - minMaj, 1);
-  const band = Math.max(8, 0.2 * majSpan);
+  // 3. Measure actual cross-section width right at the area centroid (tight +-6 mm band first)
   let lo = Infinity, hi = -Infinity;
-  for (const p of polyCenteredMm) {
-    const pm = (p.x - cx) * majX + (p.y - cy) * majY;
-    if (Math.abs(pm) <= band) {
-      const pn = (p.x - cx) * minX + (p.y - cy) * minY;
-      if (pn < lo) lo = pn;
-      if (pn > hi) hi = pn;
+  for (const band of [6.0, 14.0, 1e6]) {
+    lo = Infinity; hi = -Infinity;
+    for (const p of resampled) {
+      const pm = (p.x - cx) * majX + (p.y - cy) * majY;
+      if (Math.abs(pm) <= band) {
+        const pn = (p.x - cx) * minX + (p.y - cy) * minY;
+        if (pn < lo) lo = pn;
+        if (pn > hi) hi = pn;
+      }
     }
+    if (isFinite(lo) && isFinite(hi) && hi - lo >= 2.0) break;
   }
-  if (!isFinite(lo) || !isFinite(hi)) { lo = -12; hi = 12; }
-  const out = radiusMm * 0.45;
+  if (!isFinite(lo) || !isFinite(hi)) { lo = -10; hi = 10; }
+
+  // Small 18% outward offset guarantees the circle merges deeply into the cavity (never floating detached!)
+  const out = radiusMm * 0.18;
   return [
     { x: cx + minX * (hi + out), y: cy + minY * (hi + out), radius: radiusMm },
     { x: cx + minX * (lo - out), y: cy + minY * (lo - out), radius: radiusMm },
@@ -437,7 +469,8 @@ function warpImageToSheet(
 function buildSharpEdgeClosedMask(
   roi: ImageData,
   pxPerMm: number,
-  shadowRejection: number
+  shadowRejection: number,
+  strictMode = false
 ): Uint8Array {
   const { width: W, height: H, data } = roi;
   const targetPxPerMm = 2.0;
@@ -519,10 +552,12 @@ function buildSharpEdgeClosedMask(
   }
 
   // 3. Hysteresis thresholding calibrated at 2.0 px/mm:
-  // Soft cast shadows stay <= 18..28, while white/pastel physical rims spike 45..350!
+  // - strictMode (always-on companion for colored handles + white/patterned/metallic blades like polka-dot scissors):
+  //   weakT >= 39 stays FAR above soft cast shadow gradients (<= 26), while crisp metallic/printed blades spike 65..250!
+  // - gentle mode (white Anker charger / pastel mouse fallback): catches subtle white-on-white rims!
   const rej = Math.max(0, Math.min(100, shadowRejection)) / 100;
-  const strongT = 34 + rej * 20; // at 65% -> 47.0
-  const weakT = 15 + rej * 9;    // at 65% -> 20.8
+  const strongT = strictMode ? 72 + rej * 24 : 34 + rej * 20;
+  const weakT = strictMode ? 48 + rej * 16 : 15 + rej * 9;
 
   const edges = new Uint8Array(sN);
   const qx = new Int32Array(sN);
@@ -581,8 +616,9 @@ function buildSharpEdgeClosedMask(
     return out;
   };
 
-  const rClose = 6;
-  const rOpen = 4;
+  // In strict mode use smaller rClose/rOpen (4px / 2px) so sharp pointed scissor tips stay intact & shadows stay excluded!
+  const rClose = strictMode ? 4 : 6;
+  const rOpen = strictMode ? 2 : 4;
   const closed = morphBox(edges, rClose, true);
   let filledSmall = fillInteriorHoles(closed, sw, sh);
   filledSmall = morphBox(filledSmall, rClose, false);
@@ -804,12 +840,13 @@ function buildScoreMap(
 
   const defaultThreshold = Math.max(44, Math.min(72, bestT));
 
-  // Auto-detect white / pastel tools (like a white Anker charger or pastel rose-gold mouse on white paper):
-  // If user forced edgeAssist ON, OR if the color/darkness mask is empty (< 300 mm²) or just a thin hollow rim
-  // (solidity < 0.32), automatically fuse Scale-Invariant Sharp-Edge Closure!
-  // Solid colored/dark tools (clothespins, wrenches, drivers) stay on the pure Planckian anti-shadow mask with 0 shadow bleed.
-  let shouldRunEdges = edgeAssist;
-  if (!shouldRunEdges && resolvedBgMode === 'light') {
+  // Dual-tier Sharp-Edge Closure:
+  // 1. Gentle mode (white/pastel objects like Anker charger or Logitech rose-gold mouse): auto-triggered when color mask
+  //    is empty (< 300 mm²) or a thin hollow rim (fillRatio < 0.28), or forced manually via `edgeAssist`.
+  // 2. Strict always-on mode (on white paper): captures high-contrast white/silver/patterned blades attached to colored handles
+  //    (like polka-dot white scissor blades!) while keeping thresholds high enough (> 39) to ignore soft cast shadows!
+  let useGentleEdges = edgeAssist;
+  if (!useGentleEdges && resolvedBgMode === 'light') {
     let fgPx = 0, minX = W, maxX = -1, minY = H, maxY = -1;
     for (let y = 0; y < H; y++) {
       const row = y * W;
@@ -827,12 +864,12 @@ function buildScoreMap(
     const bboxPx = maxX > minX && maxY > minY ? (maxX - minX + 1) * (maxY - minY + 1) : 1;
     const fillRatio = fgPx / bboxPx;
     if (areaMm2 < 300 || (areaMm2 < 1200 && fillRatio < 0.28)) {
-      shouldRunEdges = true;
+      useGentleEdges = true;
     }
   }
 
-  if (shouldRunEdges) {
-    const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection);
+  if (useGentleEdges || resolvedBgMode === 'light') {
+    const edgeMask = buildSharpEdgeClosedMask(roi, pxPerMm, shadowRejection, !useGentleEdges);
     for (let i = 0; i < W * H; i++) {
       if (edgeMask[i] && scoreMap[i] < 135) {
         scoreMap[i] = 135;
