@@ -125,8 +125,9 @@ export default function App() {
   const [measuredBarMm, setMeasuredBarMm] = useState<number>(100);
   const [workspace, setWorkspace] = useState<RectifiedWorkspace | null>(null);
   const [shadowRejection, setShadowRejection] = useState<number>(65);
+  const [edgeAssist, setEdgeAssist] = useState<boolean>(true);
   const [threshold, setThreshold] = useState<number>(58);
-  const [objectHeightMm, setObjectHeightMm] = useState<number>(22);
+  const [objectHeightMm, setObjectHeightMm] = useState<number>(12);
   const [parallaxRatio, setParallaxRatio] = useState<number>(1.0);
   const [brushMode, setBrushMode] = useState<'none' | 'add' | 'erase' | 'sample_shadow'>('none');
   const [brushRadiusMm, setBrushRadiusMm] = useState<number>(4);
@@ -201,7 +202,7 @@ export default function App() {
     setErrorMsg('');
     try {
       const s = scaleOverride ?? paperScale;
-      const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode, shadowRejection);
+      const ws = calibrateAndRectifyPhoto(srcCanvas, paper, manualCornersPx, 4.5, bgMode, shadowRejection, edgeAssist);
       setWorkspace(ws);
       setThreshold(ws.defaultThreshold);
       const extracted = extractToolsFromWorkspace(ws, defaultH, parallaxRatio, 0.55, s, contourMode);
@@ -255,7 +256,7 @@ export default function App() {
   const handleBgModeChange = (nextBg: BgMode) => {
     setBgMode(nextBg);
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, nextBg, shadowRejection, workspace.shadowSamples);
+    const updatedWs = rescoreWorkspaceBg(workspace, nextBg, shadowRejection, workspace.shadowSamples, edgeAssist);
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -267,7 +268,19 @@ export default function App() {
   const handleShadowRejectionChange = (nextRej: number) => {
     setShadowRejection(nextRej);
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, nextRej, workspace.shadowSamples);
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, nextRej, workspace.shadowSamples, edgeAssist);
+    setWorkspace(updatedWs);
+    setThreshold(updatedWs.defaultThreshold);
+    const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
+    setScannedTools(extracted);
+    setPlateTools(extracted);
+  };
+
+  // Toggle Canny-style sharp-edge closure assist (white / pastel / metallic tools!)
+  const handleEdgeAssistChange = (nextEdge: boolean) => {
+    setEdgeAssist(nextEdge);
+    if (!workspace) return;
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, workspace.shadowSamples, nextEdge);
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -280,7 +293,7 @@ export default function App() {
     if (!workspace) return;
     const sample = sampleShadowAtRoiPixel(workspace, px, py);
     const nextSamples = [...workspace.shadowSamples, sample];
-    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, nextSamples);
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, nextSamples, edgeAssist);
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -291,7 +304,7 @@ export default function App() {
 
   const handleClearShadowSamples = () => {
     if (!workspace) return;
-    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, []);
+    const updatedWs = rescoreWorkspaceBg(workspace, bgMode, shadowRejection, [], edgeAssist);
     setWorkspace(updatedWs);
     setThreshold(updatedWs.defaultThreshold);
     const extracted = extractToolsFromWorkspace(updatedWs, objectHeightMm, parallaxRatio, 0.55, paperScale, contourMode);
@@ -802,6 +815,14 @@ export default function App() {
                     className="w-full"
                   />
                 </div>
+                <label className="flex items-center justify-between gap-2 text-[11px] text-stone-200 cursor-pointer">
+                  <span>{t.edgeAssistLabel}</span>
+                  <input
+                    type="checkbox"
+                    checked={edgeAssist}
+                    onChange={(e) => handleEdgeAssistChange(e.target.checked)}
+                  />
+                </label>
                 <div className="flex items-center gap-1.5">
                   <button
                     disabled={!workspace}

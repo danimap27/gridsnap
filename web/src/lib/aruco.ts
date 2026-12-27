@@ -221,8 +221,8 @@ function polygonArea(pts: Point2D[]): number {
  */
 export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
   const { width: W, height: H, data } = imageData;
-  // Work at max 1200px wide for speed, then scale corners back precisely
-  const scale = Math.min(1, 1200 / Math.max(W, H));
+  // Work at max 1500px so even smaller distant ArUco markers on cluttered desks stay crisp!
+  const scale = Math.min(1, 1500 / Math.max(W, H));
   const sw = Math.max(64, Math.round(W * scale));
   const sh = Math.max(64, Math.round(H * scale));
   const minDim = Math.min(sw, sh);
@@ -256,11 +256,12 @@ export function detectArucoMarkers(imageData: ImageData): DetectedMarker[] {
   const queueX = new Int32Array(sw * sh);
   const queueY = new Int32Array(sw * sh);
 
-  // Multi-scale passes: medium window first (typical handheld phone photo), then large, then small!
+  // Multi-scale passes: medium window first (typical handheld phone photo), then large, small, and fine low-contrast!
   const passes: [number, number][] = [
     [Math.max(25, Math.round(minDim * 0.09) | 1), 9],
     [Math.max(51, Math.round(minDim * 0.17) | 1), 9],
     [Math.max(13, Math.round(minDim * 0.038) | 1), 8],
+    [Math.max(11, Math.round(minDim * 0.024) | 1), 6],
   ];
 
   for (const [win, offsetC] of passes) {
